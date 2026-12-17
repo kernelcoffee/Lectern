@@ -18,7 +18,7 @@ from lectern.servers.stats import (
     server_list_ping,
 )
 
-# --- MOTD description variants (see docs/references/crafty-4.md) -------------
+# --- MOTD description variants (see docs/explanation/crafty-4.md) -------------
 
 
 def test_motd_plain_string():

@@ -3,7 +3,7 @@
 One process-wide ``AsyncIOScheduler``; every **enabled** ``Schedule`` row maps
 to one cron job (job id = row id, so DB and scheduler stay in step). The CRUD
 endpoints mutate the row first, then call ``sync``/``remove`` here. Design
-follows Crafty's cron-only subset (ref docs/references/crafty-4.md): no
+follows Crafty's cron-only subset (ref docs/explanation/crafty-4.md): no
 interval triggers, no chained tasks; ``one_time`` rows delete themselves after
 their first firing.
 

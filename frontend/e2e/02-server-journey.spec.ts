@@ -1,5 +1,5 @@
-// @full — the real end-to-end journey, from the docs/functional.md §5.1 happy
-// path: create a Fabric server on the New-server page, watch the dashboard
+// @full — the real end-to-end journey, along the path of
+// docs/tutorials/first-modded-server.md and beyond: create a Fabric server on the New-server page, watch the dashboard
 // follow the install, manage mods against real Modrinth, accept the EULA,
 // start the server and stop it from the console (live status feed), restore
 // a backup, edit a property, delete the server.

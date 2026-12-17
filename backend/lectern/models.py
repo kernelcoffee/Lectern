@@ -1,6 +1,6 @@
 """Database models (SQLModel) and API schemas.
 
-Table models map 1:1 to the schema in docs/technical.md §4. Enum-like columns
+Table models are summarised in docs/reference/data-model.md. Enum-like columns
 (`type`, `status`, `kind`, `source`, `trigger`, `action`) are stored as plain
 strings for simple, migration-free SQLite storage; the allowed values are
 expressed as ``str`` enums used by the API layer for validation and OpenAPI.
@@ -739,8 +739,8 @@ class ServerSizeRead(SQLModel):
 class ServerStatsRead(SQLModel):
     """Response of ``GET /servers/{id}/stats`` — a point-in-time snapshot.
 
-    Computed on request (frontend polls; no background loop, see technical.md
-    §5). Field availability degrades gracefully:
+    Computed on request (frontend polls; the history graphs come from the
+    stats sampler, see docs/explanation/server-processes.md). Field availability degrades gracefully:
 
     - server not running → ``running=False`` and every other field ``None``;
     - process up but still booting → resource fields set, ``ping`` ``None``;

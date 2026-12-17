@@ -11,7 +11,8 @@ An ``.mrpack`` is a zip holding ``modrinth.index.json`` plus optional
   (ref: mc-image-helper's install semantics; a client toggle re-includes
   them for mislabeled mods).
 
-Import semantics (docs/technical.md §3 — manifest as reconciliation input):
+Import semantics (docs/explanation/architecture.md — the manifest as a
+reconciliation input):
 
 1. The pack's pinned **loader version wins** over whatever the server was
    created with — the launcher jar is re-resolved when it differs.

@@ -1,4 +1,4 @@
-"""Modrinth — mods, plugins, resource packs, modpacks (docs/technical.md §6.5).
+"""Modrinth — mods, plugins, resource packs, modpacks (docs/reference/external-services.md).
 
 Base: https://api.modrinth.com/v2 (descriptive User-Agent set in base.py).
 - search:           GET /search?query=…&facets=[["project_type:mod"],…]
