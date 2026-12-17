@@ -1,11 +1,9 @@
-# Lectern — Functional Specification
+# Functional specification
 
-> What Lectern is expected to **do**. This document tracks scope and behaviour from a
-> product/user perspective. Technical design lives in [`technical.md`](./technical.md).
+> What Lectern is expected to **do**: scope and behaviour from a product/user perspective. The design
+> that serves it is in [Architecture](architecture.md).
 
----
-
-## 1. Vision
+## Vision
 
 Lectern is a **self-hosted web application for creating and managing modded Minecraft
 servers**, built with **simplicity** as the primary design value.
@@ -29,9 +27,7 @@ The two closest existing tools each solve only half the problem:
 Lectern = *Crafty's "server runs in the background, managed over the web" model* +
 *Prism's mod management* − *the auth weight* + *Vanilla Tweaks*.
 
----
-
-## 2. Usage Context & Audience
+## Usage context and audience
 
 - **Deployment:** Self-hosted on a trusted LAN (a home server, NAS, or spare PC).
 - **User:** A single technical hobbyist admin (server owner). Not multi-tenant.
@@ -41,13 +37,12 @@ Lectern = *Crafty's "server runs in the background, managed over the web" model*
 
 ### Deferred — not in the first version, but the design must keep the door open
 
-These are intentionally **out of the initial scope** to keep the first version small, but Lectern's
-architecture must be built so they can be added later **without a rewrite** (see the extensibility
-notes in [`technical.md`](./technical.md)):
+These were **out of the initial scope** to keep the first version small and are still open. Lectern's
+architecture lets them be added **without a rewrite** (see
+[Extensibility](architecture.md#extensibility)):
 
-- **CurseForge** as an additional content source alongside Modrinth (pluggable content providers).
 - **Bedrock edition** servers (pluggable server editions/runtimes).
-- **Other loaders** — Quilt, Paper (plugins), Forge/NeoForge (pluggable server types).
+- **Paper** servers and their plugins (pluggable server types).
 - An optional **single-password gate** for when the host is less trusted.
 
 ### True non-goals (not planned)
@@ -55,10 +50,22 @@ notes in [`technical.md`](./technical.md)):
 - Multi-user accounts, roles/permissions, audit logs, 2FA/WebAuthn.
 - Public/hosted SaaS, billing, or hardening for exposure to the open internet.
 - In-browser world editing or map rendering.
+- **CurseForge** as a second content source.
 
----
+### Why no CurseForge
 
-## 3. Scope
+The official CurseForge API is key-gated per application. Desktop
+launchers can embed an approved key in their compiled binaries, but Lectern is open source with
+a public image — an embedded key would be public, which the key terms forbid — so every
+deployment would need to apply for its own key just to search mods. Modrinth needs no key and
+covers the actively-maintained modding ecosystem; for CurseForge-only mods, download the jar in
+a browser and drop it onto the server with the file manager (mods land in `mods/`).
+
+A provider would need the API at `https://api.curseforge.com/v1` (search
+`GET /mods/search?gameId=432&…`, files `GET /mods/{id}/files`), SHA1 fingerprints instead of SHA512, and
+handling of its redistribution flags.
+
+## Scope
 
 Lectern is built in an extensible way, but the **first version deliberately targets a narrow,
 end-to-end slice**:
@@ -77,28 +84,27 @@ end-to-end slice**:
 auto-updates and the newer-version indicators.
 
 **Design implication:** server types/editions and content sources are treated as **pluggable
-providers** from day one (see [`technical.md`](./technical.md) §§ 2, 6). Fabric and Modrinth are
+providers** from day one (see [Extensibility](architecture.md#extensibility)). Fabric and Modrinth were
 the first concrete implementations of those abstractions — not hard-coded assumptions.
 
-Note on terminology: "mods" (Fabric/Quilt) and "plugins" (Paper) are both sourced from Modrinth
-and behave the same way from the user's point of view — install, enable/disable, update, remove —
-which is why one content pipeline serves them all.
+Note on terminology: "mods" (Fabric, Quilt, NeoForge, Forge) and "plugins" (Paper, not
+supported yet) are both sourced from Modrinth and behave the same way from the user's point of
+view — install, enable/disable, update, remove — which is why one content pipeline serves them all.
 
----
+## Functional requirements
 
-## 4. Functional Requirements
-
-### 4.1 Server Management
+### Server management
 
 - **F-SM-1 — Create server.** A guided wizard collects, in order:
-  1. **Server type / flavour** — Vanilla or a loader (Fabric first; Quilt/Paper/… later). This
-     is a first-class choice, not a fixed default.
+  1. **Server type / flavour** — Vanilla, Fabric, Quilt, NeoForge or Forge; a **Velocity** proxy is
+     created from the same page. This is a first-class choice, not a fixed default.
   2. **Minecraft version** — the admin explicitly picks the game version from the list Lectern
-     fetches live for that type (e.g. Mojang's release list for Vanilla/Fabric). All supported
+     fetches live for that type (Mojang's release list for Vanilla, Fabric's own list for Fabric).
+     All supported
      versions are offered, newest first; older releases remain selectable. (Snapshots may be
      included behind a toggle later.)
-  3. **Loader/build version** (only when the type needs one) — e.g. the Fabric loader version, or
-     a Paper build. Lectern defaults to the recommended/latest but the admin can override.
+  3. **Loader/build version** (only when the type needs one) — e.g. the Fabric loader version.
+     Lectern defaults to the recommended/latest but the admin can override.
   4. **Name, port, and allocated memory.**
   5. **Security** — an **Enable whitelist** option, **on by default** (secure by default): it seeds
      `white-list=true` into `server.properties`, so only whitelisted players can join. The wizard
@@ -106,14 +112,16 @@ which is why one content pipeline serves them all.
      can connect.
 
   The **type + Minecraft version together drive everything downstream**: which loader builds are
-  offered, which server jar is downloaded, and which Java runtime is auto-resolved (see 4.5). On
+  offered, which server jar is downloaded, and which Java runtime is auto-resolved (see
+  [Java runtime management](#java-runtime-management)). On
   completion Lectern downloads the correct jar, prepares the directory, and the server appears in
   the list.
 - **F-SM-1a — Version compatibility.** The wizard only offers combinations that exist: loader
   builds are filtered to the chosen Minecraft version, and content searches later are scoped to the
   server's type + version so incompatible items aren't shown.
 - **F-SM-2 — List servers.** A dashboard shows all servers with name, type, MC version, and live
-  status (stopped / starting / running / stopping / crashed), plus quick start/stop controls.
+  status (installing / install failed / stopped / starting / running / stopping / crashed), plus quick
+  start/stop controls.
 - **F-SM-3 — Start / Stop / Restart / Kill.** The admin can control each server's process.
   Stop is graceful (sends the `stop` console command, waits a configurable timeout); Kill is a
   forced termination for hung processes.
@@ -139,11 +147,12 @@ which is why one content pipeline serves them all.
   not edited here.
 - **F-SM-6 — EULA.** On first start Lectern surfaces the Minecraft EULA and requires the admin to
   accept it; acceptance writes `eula=true`.
-- **F-SM-7 — Delete server.** Removes the server and its files (with confirmation), optionally
-  keeping backups.
+- **F-SM-7 — Delete server.** Removes the server and its files (with confirmation). The backup
+  archives stay on disk, under `LECTERN_DATA/backups/{server_id}/`, but are no longer listed in the
+  interface.
 - **F-SM-8 — Live stats.** For a running server, show CPU and memory usage and current player
   count / max players.
-- **F-PL-1 — Players.** *(post-M12)* A global **player registry** (the "friends" list) where the
+- **F-PL-1 — Players.** A global **player registry** (the "friends" list) where the
   admin adds players by **username or UUID**, validated against Mojang (name↔UUID resolved and
   stored canonical). From a server's **Players** tab those registered players are added to / removed
   from the server's **whitelist**, **operators**, and **banned** lists — backed by the server's own
@@ -177,14 +186,16 @@ which is why one content pipeline serves them all.
   Both the classic join/leave lines and the Minecraft 26.3 `System chat:` broadcasts (which
   replaced them) are recognised; a login logged twice counts once.
 - **F-EV-1 — Event timeline.** A persisted per-server event log — start/stop, crashes,
-  auto-restart attempts and give-ups, backup created/restored/failed, and failed schedule runs —
+  auto-restart attempts and give-ups, backup created/restored/failed, scheduled mod updates, and
+  failed schedule runs —
   so incidents that only flashed by in the live console (a 3am crash, a failed nightly backup)
   are still reviewable later. Shown as a "Recent events" panel on the Dashboard (all servers,
   with names) and in a server's Metrics tab (that server only). Kept to the newest ~300 events
   per server; recording failures never break the action being recorded.
-- **F-APP-1 — App settings.** *(post-M12)* A Settings page edits app-level tunables — the file-
+- **F-APP-1 — App settings.** A Settings page edits app-level tunables — the file-
   manager upload limit, the world-import upload limit, the backup upload limit, the restore disk
-  reserve, and the create-form default memory — that would otherwise be env vars / config file.
+  reserve, and the create-form default memory for servers and for proxies — that would otherwise be
+  env vars / config file.
   Overrides persist server-side (the `Setting` table, layered over the env defaults) and take
   effect immediately. Deployment settings (data dir, host, port) stay env-only by design.
 - **F-SM-12 — Live status.** Status changes (stop from the UI or the console, a scheduled stop, a
@@ -204,7 +215,7 @@ which is why one content pipeline serves them all.
   file edits) stays the fallback for older versions, proxies and whenever the connection is
   down, so nothing depends on it. The server page shows a "management protocol" chip while
   connected (schema version on hover) and a "connecting…" chip while it is not.
-- **F-SM-11 — File manager.** *(M12)* Browse and edit a server's files from the UI — the escape
+- **F-SM-11 — File manager.** Browse and edit a server's files from the UI — the escape
   hatch for config Lectern doesn't model (`config/`, `ops.json`, reading `logs/`). A table
   (Name · Type · Modified · Size · Permissions) with multi-select; navigate the tree, edit text
   files in a **modal editor**, upload (button or **drag-and-drop**, multiple at once) / download,
@@ -213,7 +224,7 @@ which is why one content pipeline serves them all.
   out are refused; unzip is zip-slip guarded + size-capped); Lectern's own `.lectern/` is hidden
   and read-only; binary or oversized files offer a download instead of a garbled editor. Edits
   apply at the next start (like Properties).
-- **F-SM-10 — Import a world at creation.** *(added post-M10)* When creating a server the admin
+- **F-SM-10 — Import a world at creation.** When creating a server the admin
   can optionally start it on an **existing world** instead of a freshly-generated one — by
   uploading a world `.zip` or giving a download URL. Lectern locates the world folder inside the
   archive (`level.dat` at the root or one wrapper folder deep), extracts it into the new server's
@@ -223,7 +234,7 @@ which is why one content pipeline serves them all.
   field imports everything. Uploads show a **progress bar** (worlds run to several GB). Best when
   the world matches the server's Minecraft version. Creation-only for now (replacing a live
   server's world later is a backup-restore, not this flow).
-- **F-SM-9 — Change Minecraft version.** *(gap found post-M8)* The admin can move an existing
+- **F-SM-9 — Change Minecraft version.** The admin can move an existing
   (stopped) server to another Minecraft version: Lectern re-provisions the server jar / loader
   build and the matching Java runtime, re-resolves installed content against the new version
   (updating what has a compatible build, disabling and reporting what doesn't), and surfaces a
@@ -237,21 +248,23 @@ which is why one content pipeline serves them all.
   flags when a newer loader build exists, and the picker defaults to the installed build so
   nothing is changed by accident.
 
-### 4.2 Mods & Plugins (Content)
+### Mods and plugins (content)
 
 - **F-C-1 — Browse & search.** Search Modrinth for content compatible with the selected server
   (results filtered by the server's loader and Minecraft version automatically).
 - **F-C-2 — Install.** Install a chosen item; its file is downloaded, verified by checksum, and
-  placed in the correct location (`mods/` for Fabric/Quilt, `plugins/` for Paper).
+  placed in the correct location (`mods/` for mods, `resourcepacks/` for resource packs,
+  the world's `datapacks/` for datapacks).
 - **F-C-3 — List installed.** Show all installed content for a server with name, version, and
   whether an update is available.
 - **F-C-4 — Enable / disable.** Toggle an item on/off without deleting it (e.g. disabled files
   are suffixed so the server ignores them).
 - **F-C-5 — Update.** Detect when a newer compatible version exists and let the admin update to
-  it (individually or in bulk).
+  it, one item at a time, all at once with **Update all**, or regularly through an
+  **Update mods** schedule.
 - **F-C-6 — Remove.** Uninstall an item and clean up its file and metadata.
-- **F-C-7 — Dependencies.** When installing content with required dependencies, Lectern surfaces
-  them and offers to install them too.
+- **F-C-7 — Dependencies.** Required dependencies are installed along with the content; optional
+  ones only when the admin ticks **Also install optional dependencies**.
 - **F-C-8 — Project details.** Clicking a Modrinth item (installed, or a search result) opens its
   details in a **side panel next to the list** (above it on phones), not a popup, so the list
   stays usable: icon, summary, stats, categories, the **full description** (rendered markdown),
@@ -266,13 +279,15 @@ which is why one content pipeline serves them all.
 - **F-C-10 — Search keeps its text.** In the content browser the search query survives switching
   content type or provider; no retyping on every filter change.
 
-### 4.3 Modpacks
+### Modpacks
 
-- **F-MP-1 — Import `.mrpack`.** The admin can import a Modrinth modpack file. Lectern reads its
-  manifest, installs the specified loader and Minecraft version, downloads and verifies every
-  listed mod, and applies bundled config overrides — producing a ready-to-run server.
+- **F-MP-1 — Import `.mrpack`.** The admin can import a Modrinth modpack file onto an existing
+  **Fabric or Quilt** server of the pack's Minecraft version; any other server is refused with the
+  reason. Lectern reads the pack's manifest, switches to its loader build, downloads and verifies every
+  listed mod (client-only ones are skipped), and applies bundled config overrides — producing a
+  ready-to-run server.
 
-### 4.4 Resource Packs
+### Resource packs
 
 - **F-RP-1 — Upload / install packs.** The admin can add resource packs (from Modrinth or by
   upload); Lectern reads each pack's metadata (`pack.mcmeta`) for name/format.
@@ -285,14 +300,14 @@ which is why one content pipeline serves them all.
 - **F-RP-3 — Serve to clients (optional).** Lectern can set the server's `resource-pack` /
   `resource-pack-sha1` properties so players are prompted to download the pack.
 
-### 4.5 Java Runtime Management
+### Java runtime management
 
 - **F-J-1 — Auto-provision Java.** Lectern automatically determines the Java version each
   Minecraft version requires and downloads the matching Temurin (Adoptium) JRE if not already
   present. Runtimes are shared across servers that need the same version. The admin never has to
   install Java manually.
 
-### 4.6 Backups
+### Backups
 
 - **F-B-1 — Create backup.** On demand, Lectern creates a compressed archive of a server's data,
   stored outside the server directory. A running server is either stopped and restarted around
@@ -304,10 +319,11 @@ which is why one content pipeline serves them all.
   says how the world was flushed ("flushed via management protocol", "flushed via console" or
   "not flushed").
 - **F-B-2 — List backups.** Show existing backups per server with timestamp and size.
-- **F-B-3 — Restore.** Restore a chosen backup; the server is stopped first, the archive is
+- **F-B-3 — Restore.** Restore a chosen backup. The server must be stopped first; the archive is
   validated (including that it fits on the disk once unpacked while leaving a free-space margin,
   the *Restore disk reserve* app setting, default 1024 MB), and the data is replaced.
-- **F-B-4 — Retention.** Optionally prune old backups automatically (e.g. keep the last N).
+- **F-B-4 — Retention.** Old backups are pruned automatically: each server keeps its newest N
+  (default 10).
 - **F-B-5 — Upload backup.** Upload a whole-server zip on the Backups tab and it joins the list
   as an `uploaded` backup, restorable like any other. The use case is offline editing: download
   a backup, change it (e.g. prune region files so chunks regenerate with new biomes/features),
@@ -321,13 +337,14 @@ which is why one content pipeline serves them all.
   counts toward retention and is capped by the *Backup upload limit* app setting (default
   16384 MB).
 
-### 4.7 Scheduling
+### Scheduling
 
-- **F-SC-1 — Scheduled actions.** The admin can schedule recurring actions per server —
-  **start**, **stop**, **restart**, or **backup** — using a cron-style schedule, and enable or
-  disable each schedule.
+- **F-SC-1 — Scheduled actions.** The admin can schedule actions per server — **start**, **stop**,
+  **restart**, **backup**, **update mods**, or **run a console command** — using a cron-style schedule,
+  and enable or disable each schedule. A schedule can also be **one-time**: it deletes itself after it
+  has run.
 
-### 4.8 Request origin check
+### Request origin check
 
 - **F-RG-1 — Host rule.** Lectern answers an HTTP request or WebSocket handshake only when its
   `Host` header is an IP address, `localhost`, a single-word name, a name ending in `.local`,
@@ -351,41 +368,7 @@ which is why one content pipeline serves them all.
 - **Limit.** A cross-site simple `GET` (an image, a script, a followed link) carries no `Origin`
   and faces only the Host rule, so `GET` routes must have no side effects.
 
----
-
-## 5. Key User Flows
-
-### 5.1 Create and run a modded server (happy path)
-
-1. Admin clicks **New Server** → picks **Fabric**.
-2. Selects Minecraft **1.20.1** and a Fabric loader build.
-3. Names it, sets port and memory → **Create**.
-4. Lectern downloads the Fabric server jar and the correct JRE, prepares the folder.
-5. Admin opens the server, accepts the **EULA**, clicks **Start**.
-6. The **console** streams live; the server reaches "Done".
-7. Admin opens **Mods**, searches "Fabric API", clicks **Install** (dependencies handled).
-8. Restarts the server; the mod loads.
-
-### 5.2 Add Vanilla Tweaks
-
-1. Admin opens a server → **Resource Packs** → **Vanilla Tweaks**.
-2. Picks tweaks from the categories for that MC version → **Generate**.
-3. Lectern builds the pack, installs it, and (optionally) sets it as the server resource pack.
-
-### 5.3 Backup & restore
-
-1. Admin clicks **Backup Now**; an archive is created.
-2. Later, something breaks → admin picks a backup → **Restore**.
-3. Lectern stops the server, validates and restores the archive, confirms success.
-
-### 5.4 Keep content updated
-
-1. Admin opens **Mods**; items with newer versions are flagged **Update available**.
-2. Admin clicks **Update All**; Lectern fetches and verifies the new versions and swaps them in.
-
----
-
-## 6. Acceptance Criteria (first-version definition of done)
+## Acceptance criteria (first-version definition of done)
 
 - Can create, start, stop, restart, and delete **Vanilla** and **Fabric** servers from the
   browser, with Java provisioned automatically.
@@ -394,7 +377,8 @@ which is why one content pipeline serves them all.
 - Can import a `.mrpack` and get a runnable server.
 - Can generate and install a **Vanilla Tweaks** resource pack.
 - Can create, list, and restore backups, and schedule restarts/backups.
-- A request or WebSocket handshake with a foreign `Host` or `Origin` is refused (§4.8).
-- Runs on a LAN host via a single documented command (e.g. `docker compose up`).
-- Provider abstractions (server type, content source) are in place so Quilt/Paper/Forge and
-  CurseForge can be added later without reworking the core.
+- A request or WebSocket handshake with a foreign `Host` or `Origin` is refused ([request origin
+  check](#request-origin-check)).
+- Runs on a LAN host via a single documented command (`docker compose up -d`).
+- Provider abstractions (server type, content source) are in place so new ones can be added
+  without reworking the core, as Quilt, NeoForge, Forge and Velocity since were.
