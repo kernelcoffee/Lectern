@@ -8,7 +8,6 @@ A self-hosted web app for creating and running modded Minecraft servers on a tru
 One Docker image serves a FastAPI backend and a built React SPA on one port. No auth by design.
 Core mission is done (v0.3.0); current work is the improvement phase.
 
-- `docs/functional.md` — what it does: scope and requirements.
 - The todo list is the GitHub project **Lectern**
   (<https://github.com/users/kernelcoffee/projects/7>), not a file; **it is the single source
   of truth for what is planned and what is in progress.** It tracks repository issues, ideas
@@ -17,8 +16,14 @@ Core mission is done (v0.3.0); current work is the improvement phase.
   Status Backlog. New repository issues land in To triage until they are sorted. Keep Status
   current as work moves: Backlog, Ready (planned), In progress, In review (PR open), Done.
 - `docs/plans/` — plan documents. Local and git-ignored; never commit them.
-- `docs/technical.md` — architecture, on-disk layout, provider integrations, API surface.
-- `docs/references/` — notes on Crafty 4 and mc-image-helper (patterns borrowed from them).
+- The documentation follows [Diátaxis](https://diataxis.fr): four directories under `docs/`, each with
+  a `README.md` index. The root README is only the entry point.
+  - `docs/tutorials/` — lessons for newcomers.
+  - `docs/how-to/` — steps toward one goal (upgrade, back up, reverse proxy, develop).
+  - `docs/reference/` — facts to look up: configuration, container, API, data model, on-disk
+    layout, external services.
+  - `docs/explanation/` — why: `functional-spec.md` (scope and `F-*` requirements),
+    `architecture.md`, one page per subsystem, notes on Crafty 4 and mc-image-helper.
 
 ## Layout
 
@@ -96,11 +101,16 @@ the Playwright smoke tier, and a Docker build. Pushes to `main` publish the `mas
   via `events.py`. Recording failures must never break the action being recorded.
 - **Providers:** new server types go through the registry in `servers/types.py`; new content
   sources implement the `providers/base.py` interface. Do not special-case in core logic.
-  Modrinth is deliberately the only content source (CurseForge rejected; see README).
+  Modrinth is deliberately the only content source (CurseForge rejected; see
+  `docs/explanation/functional-spec.md`).
 - **Frontend:** keep API types in `src/api/*` mirroring backend schemas. Use the shared
   `Modal` and `Toasts` components rather than new ad-hoc ones. Layout must work on phones.
-- **Docs:** when a feature ships, update `docs/functional.md` (requirements), the
-  item on the project board, and `docs/technical.md` if the API or layout changed. Bump the version in both
+- **Docs:** when a feature ships, update the requirement in `docs/explanation/functional-spec.md`,
+  the item on the project board, and whatever else it changed: `docs/reference/` for a setting,
+  endpoint, table or path, the how-to guide or tutorial that names a changed button or command,
+  the explanation page for a changed design. Put each text in the directory of its kind, one fact
+  in one place with links to it, and add new pages to their directory's index. In code comments
+  cite a page by path, never by section number. Bump the version in both
   `backend/pyproject.toml` and `frontend/package.json` together for a release.
 
 ## Agent team

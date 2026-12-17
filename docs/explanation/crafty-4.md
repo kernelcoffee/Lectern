@@ -25,7 +25,7 @@ users/roles/per-server-permissions and JSON-schema request validation.
 | **Crash-restart cap** | Watcher increments `restart_count`; after 3 restarts it gives up, marks crashed, stops watching. Also a per-server `ignored_exits` list (default `"0"`) — exit codes treated as clean | **M5/M11** — our `crash_restart` currently retries forever; add a restart cap (and consider ignored exit codes) |
 | **Auto-start with delay** | `auto_start` + `auto_start_delay` (default 10 s) per server, scheduled at boot — staggers JVM startups | **M11** — add a delay to our planned auto-start |
 | **Backup configs, not one backup** | Multiple named backup configs per server: own `backup_location`, `excluded_dirs`, `max_backups` (retention prune), `compress`, `shutdown` (stop server first), `before`/`after` command hooks, `enabled`, live `status` JSON on the row | **M9** — at minimum: exclusions, retention, compress flag, optional stop-before-backup; `before`/`after` hooks are cheap wins |
-| **Backup location guard** | `validate_backup_location`: `resolve()` both paths, reject if server path == target or is any parent of it (recursive-archive protection) — the guard our technical.md §8 already cites | **M9** — implement exactly this check |
+| **Backup location guard** | `validate_backup_location`: `resolve()` both paths, reject if server path == target or is any parent of it (recursive-archive protection) — the guard [Backups](backups.md#path-traversal-guard) describes | **M9** — implement exactly this check |
 | **Restore flow** | Stop server → validate archive/path traversal → replace dir (optional `in_place`) → notify all users of success/failure | **M9** |
 | **Richer schedules** | `Schedules` row: `interval`+`interval_type` *or* `cron_string`, `one_time` flag, `action` + optional raw console `command` action, **chained tasks** (`parent` id + `delay` seconds after parent fires), computed `next_run` shown in UI | **M10** — adopt "send command" as a schedulable action, `one_time`, and surface `next_run`; chaining is post-v1 |
 | **EULA prompt on start** | Start detects `eula.txt` not accepted → pushes a prompt over WS instead of failing silently; auto-start logs an explicit error | **done (M4)** — matches our gate; keep the auto-start-vs-EULA error path in mind for M11 |
@@ -65,7 +65,7 @@ users/roles/per-server-permissions and JSON-schema request validation.
 - **Thread sprawl.** Per server: a start thread, a stdout-reader thread, backup threads, and two
   `BackgroundScheduler`s. Backup dedup is done by *enumerating live threads by name*. Our
   async-first model (one pump task per process, one app-level scheduler in M10) is the deliberate
-  counter-design — technical.md §1 already states this.
+  counter-design — see [Architecture](architecture.md#technology-stack).
 - **Polling for lifecycle events.** Crash detection polls `check_running()` every 30 s; stop polls
   every 2 s. We get the same for free by `await`ing `proc.wait()` — keep it event-driven.
 - **Class-level mutable state.** `ServerOutBuf.lines` is a class attribute keyed by server id —

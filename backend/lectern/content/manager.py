@@ -1,7 +1,7 @@
 """Install/remove/toggle/update content on a server (M6, mods first).
 
 Source of truth is the per-server manifest ``.lectern/manifest.json``
-(docs/technical.md §3): every operation edits the manifest's item list, then
+(docs/explanation/architecture.md): every operation edits the manifest's item list, then
 
 1. **reconciles files** against it — replaced/removed filenames are deleted,
    missing files are downloaded (sha512-verified), and
@@ -52,7 +52,7 @@ def kind_dir(server_dir: Path, kind: str) -> Path:
         return server_dir / world / "datapacks"
     return server_dir / KIND_DIRS.get(kind, kind)
 
-# ``ContentSource`` registry (docs/technical.md §2). Modules exposing:
+# ``ContentSource`` registry (docs/explanation/architecture.md). Modules exposing:
 # search / list_versions / get_project / get_projects / check_update.
 SOURCES: dict[str, Any] = {modrinth.key: modrinth}
 

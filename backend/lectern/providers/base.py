@@ -3,8 +3,9 @@
 ``get_json`` is a tiny cached GET: responses are cached on disk under
 ``cache/http`` with a TTL so repeated catalog lookups don't hammer upstream
 APIs. The ``ContentSource`` and ``ServerTypeProvider`` protocols define the two
-extensibility seams (see docs/technical.md §2) — Modrinth/Fabric are the first
-implementations; CurseForge/Quilt/Paper/etc. slot in behind the same shapes.
+extensibility seams (see docs/explanation/architecture.md) — Modrinth/Fabric were
+the first implementations; new sources and server types slot in behind the same
+shapes.
 """
 
 from __future__ import annotations

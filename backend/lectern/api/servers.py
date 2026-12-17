@@ -75,7 +75,7 @@ from ..ws import progress_hub, status_hub
 router = APIRouter(prefix="/api/servers", tags=["servers"])
 log = logging.getLogger(__name__)
 
-# WebSocket console lives outside the /api prefix (see docs/technical.md §5),
+# WebSocket console lives outside the /api prefix (see docs/reference/api.md),
 # and Vite proxies /ws separately.
 console_router = APIRouter(tags=["console"])
 
@@ -783,7 +783,7 @@ async def server_stats(
     Resource usage comes from psutil on the live process; player counts/MOTD
     from a Server List Ping to localhost on the *effective* port — read from
     ``server.properties``, not the DB column, since that's what the process
-    actually bound (see docs/references/crafty-4.md)."""
+    actually bound (see docs/explanation/crafty-4.md)."""
     server = session.get(Server, server_id)
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Server not found")

@@ -1,8 +1,8 @@
-"""Vanilla Tweaks — generated resource packs (docs/technical.md §6.6).
+"""Vanilla Tweaks — generated resource packs (docs/reference/external-services.md).
 
 Base: https://vanillatweaks.net. There is **no official/stable API** — these
 are the endpoints the website itself uses (same ones mc-image-helper relies
-on; see docs/references/mc-image-helper.md), so everything here is isolated
+on; see docs/explanation/mc-image-helper.md), so everything here is isolated
 behind this module and fails as a clean ``VanillaTweaksError``.
 
 - Catalog:    GET /assets/resources/json/{major.minor}/{rp|dp|ct}categories.json

@@ -603,7 +603,7 @@ expect_handover gid-only
   || fail "gid-only: a direct child owned by 1000:0 was not handed over"
 pass "handover rule: a direct child owned by uid 1000 with another gid is handed over"
 
-# The capabilities the README names for a cap_drop: ALL setup: CHOWN for a
+# The capabilities docs/how-to/run-the-container.md names for a cap_drop: ALL setup: CHOWN for a
 # handover, SETUID, SETGID and SETPCAP to drop root. With those alone a
 # root-owned volume is handed over and the command runs as lectern.
 mincaps="$(volume mincaps)"

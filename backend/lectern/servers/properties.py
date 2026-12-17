@@ -2,7 +2,7 @@ r"""``server.properties`` parsing, rendering, and typed validation (M5).
 
 The editor is backed by a **typed definitions map** for common keys (pattern
 borrowed from mc-image-helper's ``set-properties`` — see
-docs/references/mc-image-helper.md): the frontend renders real widgets from it
+docs/explanation/mc-image-helper.md): the frontend renders real widgets from it
 and the PATCH endpoint validates against it. Unknown keys are accepted as
 free-form strings so exotic/modded properties still work.
 

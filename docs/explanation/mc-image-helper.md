@@ -23,7 +23,7 @@ codes, modpack version…), and the **relative paths of every file it wrote**. O
 Consequences: removing a mod from the desired list removes its jar; a modpack upgrade deletes
 files the new version no longer ships; `allFilesPresent(dir, manifest)` lets a command skip all
 work when nothing changed (with glob-based `ignoreMissingFiles` exceptions). **This is exactly
-what Lectern's `.lectern/manifest.json` (technical.md §3) should do in M6/M8** — not just record
+what Lectern's `.lectern/manifest.json` ([fields](../reference/on-disk-layout.md#content-manifest)) should do in M6/M8** — not just record
 installs, but be the reconciliation input that makes install/update/remove and `.mrpack`
 re-import convergent operations.
 
@@ -81,7 +81,7 @@ re-import convergent operations.
   already do this in the install pipeline).
 - **WireMock fixture tests**: every provider client is tested against recorded HTTP fixtures
   (`src/test/resources/**` mappings) — the Java twin of our "recorded fixtures" strategy
-  (technical.md §11); their fixtures are a handy catalog of real API response shapes.
+  ([Testing strategy](architecture.md#testing-strategy)); their fixtures are a handy catalog of real API response shapes.
 
 ## Functional points to adopt
 

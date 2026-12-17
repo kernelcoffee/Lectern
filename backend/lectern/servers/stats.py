@@ -1,14 +1,14 @@
 """Live server stats (M5): psutil resource usage + Minecraft Server List Ping.
 
-Pull-based only — everything here is computed on ``GET /servers/{id}/stats``
-(driven by frontend polling); there is no background stats loop (see
-docs/technical.md §5).
+The live endpoint is pull-based: ``GET /servers/{id}/stats`` computes on request
+(driven by frontend polling). ``stats_sampler.py`` reuses these primitives for
+the history graphs (see docs/explanation/server-processes.md).
 
 The Server List Ping follows the wiki.vg status protocol: varint-framed
 handshake (next state = status) then a status request; the response is a JSON
 document. MOTD ``description`` comes in several shapes in the wild — a plain
 string, ``{"text": …}``, ``{"translate": …}``, or a ``{"extra": [...]}``
-component tree (see docs/references/crafty-4.md) — ``motd_text`` flattens all
+component tree (see docs/explanation/crafty-4.md) — ``motd_text`` flattens all
 of them. The favicon is optional.
 """
 
