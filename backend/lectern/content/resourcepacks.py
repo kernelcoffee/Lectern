@@ -33,6 +33,7 @@ from pathlib import Path
 
 from sqlmodel import Session
 
+from ..events import WriteProbe
 from ..models import ContentItem
 from ..providers import vanillatweaks as vt
 from ..providers.base import download_file
@@ -158,10 +159,12 @@ async def install_vanillatweaks(
     packs: dict[str, list[str]],
     mc_version: str,
     pack_type: str = "resourcepacks",
+    probe: WriteProbe | None = None,
 ) -> list[ContentItem]:
     """Generate + install the VT selection, replacing the server's previous
     VT set of the same type. Unchanged selection (same fingerprint) →
-    returns the existing items without regenerating.
+    returns the existing items without regenerating. ``probe.wrote`` is set
+    just before the previous set is removed.
 
     Resource packs and crafting tweaks are one zip → one item; the datapacks
     download is a zip of datapack zips → one item per extracted member."""
@@ -189,6 +192,8 @@ async def install_vanillatweaks(
         base_name = f"{_TYPE_LABEL[pack_type]} ({pack_count} packs)"
 
         # Out with the previous set of this type (files + manifest entries).
+        if probe is not None:
+            probe.wrote = True
         for old in existing:
             manager._delete_item_file(server_dir, old)
             items.remove(old)

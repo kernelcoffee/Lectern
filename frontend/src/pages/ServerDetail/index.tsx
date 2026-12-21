@@ -3,7 +3,8 @@
 // Page anatomy (top to bottom):
 //   status chip + name → meta line → EULA gate (until accepted) →
 //   start/stop/restart/kill controls → StatsBar (only while running) →
-//   tab bar (Console | Properties) → active tab.
+//   crash banner (crashed only) → tab bar (Console, Metrics, Timeline, then
+//   the tabs that apply to the server type) → active tab.
 //
 // Data flow:
 //   * `server` (ServerDetail) is fetched once on mount and refreshed after
@@ -22,6 +23,9 @@
 //     late connect and a later drop to the console fallback both show up.
 //   * PropertiesTab reports saved settings back via onServerUpdate so the
 //     meta line (port/memory) updates without a refetch.
+//   * The crash banner reads the newest lifecycle events only, so newer
+//     events of other categories (joins, changes) cannot hide the reason.
+//     TimelineTab polls the full timeline on its own 10 s timer.
 //
 // Tabs are plain conditional rendering (no router): `tab` state picks which
 // component is mounted. Console unmounts while on Properties, dropping its
@@ -59,10 +63,12 @@ import ProxyTab from "./ProxyTab";
 import ResourcePacksTab from "./ResourcePacksTab";
 import ScheduleTab from "./ScheduleTab";
 import StatsBar from "./StatsBar";
+import TimelineTab from "./TimelineTab";
 
 type Tab =
   | "console"
   | "metrics"
+  | "timeline"
   | "proxy"
   | "players"
   | "mods"
@@ -148,7 +154,7 @@ export default function ServerDetail({
       return;
     }
     let live = true;
-    getServerEvents(serverId, 10)
+    getServerEvents(serverId, { limit: 10, categories: ["lifecycle"] })
       .then((events) => {
         const crash = events.find((e) => e.kind === "crashed");
         if (live) setCrashReason(crash?.message || null);
@@ -444,7 +450,7 @@ export default function ServerDetail({
       {/* Tabs — plain conditional rendering, no router. */}
       {!installing && (
         <>
-          {/* Scrolls horizontally on narrow screens — 11 tabs never fit a phone. */}
+          {/* Scrolls horizontally inside itself: the tabs never fit a phone. */}
           <div className="flex gap-1 border-b border-slate-800 overflow-x-auto">
             <TabButton
               label="Console"
@@ -455,6 +461,11 @@ export default function ServerDetail({
               label="Metrics"
               active={tab === "metrics"}
               onClick={() => setTab("metrics")}
+            />
+            <TabButton
+              label="Timeline"
+              active={tab === "timeline"}
+              onClick={() => setTab("timeline")}
             />
             {isProxy && (
               <TabButton
@@ -540,6 +551,7 @@ export default function ServerDetail({
             />
           )}
           {tab === "metrics" && <MonitorPanel serverId={serverId} />}
+          {tab === "timeline" && <TimelineTab serverId={serverId} isProxy={isProxy} />}
           {tab === "proxy" && <ProxyTab serverId={serverId} />}
           {tab === "players" && <PlayersTab serverId={serverId} msmp={server.msmp} />}
           {tab === "schedule" && <ScheduleTab serverId={serverId} />}

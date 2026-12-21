@@ -283,23 +283,27 @@ def test_fire_update_mods_applies_and_records(monkeypatch, tmp_path):
         session.commit()
 
     calls: list[tuple] = []
-
-    async def fake_apply(session, sid, server_dir, *, mc_version):
-        calls.append((sid, str(server_dir), mc_version))
-        return ["Sodium 0.9.0 → 0.9.1"]
-
-    recorded: list[tuple] = []
     from lectern import events
     from lectern.content import manager as content_manager
 
+    async def fake_apply(session, sid, server_dir, *, mc_version):
+        calls.append((sid, str(server_dir), mc_version))
+        return content_manager.UpdateRun(summaries=["Sodium 0.9.0 → 0.9.1"], applied=1)
+
+    recorded: list[tuple] = []
+
+    def fake_record(sid, kind, message="", **kwargs):
+        recorded.append((sid, kind, message, kwargs.get("touches_files")))
+
     monkeypatch.setattr(content_manager, "apply_updates_all", fake_apply)
-    monkeypatch.setattr(
-        events, "record", lambda sid, kind, message="": recorded.append((sid, kind, message))
-    )
+    monkeypatch.setattr(events, "record", fake_record)
     try:
         asyncio.run(scheduler_service._fire(schedule_id))
         assert calls == [(server_id, str(tmp_path), "1.21")]
-        assert (server_id, "mods_updated", "Sodium 0.9.0 → 0.9.1") in recorded
+        assert recorded == [
+            (server_id, "mods_updated", "Sodium 0.9.0 → 0.9.1", True),
+            (server_id, "schedule_ran", "Mod update: Sodium 0.9.0 → 0.9.1", None),
+        ]
     finally:
         _cleanup(server_id)
 

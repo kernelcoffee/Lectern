@@ -13,9 +13,12 @@ _settings = get_settings()
 
 # check_same_thread=False lets FastAPI's threadpool-run endpoints share the
 # engine; SQLite is fine for this single-instance, LAN-scale workload.
+# hide_parameters keeps bound values out of every logged database error: an
+# event message can hold a console command with a password in it.
 engine = create_engine(
     f"sqlite:///{_settings.db_path}",
     connect_args={"check_same_thread": False},
+    hide_parameters=True,
 )
 
 
@@ -52,15 +55,43 @@ def _add_missing_columns(target_engine=None) -> None:
                 conn.execute(text(ddl))
 
 
+# The Dashboard feed (api/events.py, _dashboard_statement) reads the newest
+# rows of ten kinds out of a table that is mostly player, change and console
+# rows. It walks this index backwards, kind by kind; without it every poll
+# scans the table.
+_EVENT_KIND_INDEX = (
+    "CREATE INDEX IF NOT EXISTS ix_serverevent_kind_id ON serverevent (kind, id)"
+)
+
+
+def _add_missing_indexes(target_engine=None) -> None:
+    """Create the indexes that ``create_all`` cannot give an existing table.
+
+    ``create_all`` only creates an index together with its table, so an index
+    declared on the model would exist in new databases and be missing from
+    upgraded ones. Creating it here, with ``IF NOT EXISTS``, gives both the
+    same schema. Indexes are only ever *added*, like columns.
+    """
+    target_engine = target_engine if target_engine is not None else engine
+    with target_engine.begin() as conn:
+        conn.execute(text(_EVENT_KIND_INDEX))
+
+
 def init_db() -> None:
     """Create the data directory tree and all tables (idempotent), then add
-    any columns newer models declare that an older database lacks."""
+    any columns and indexes an older database lacks."""
     _settings.ensure_dirs()
     # Import models for side-effect registration on SQLModel.metadata.
     from . import models  # noqa: F401
 
     SQLModel.metadata.create_all(engine)
     _add_missing_columns()
+    _add_missing_indexes()
+    # Late import: events imports this module. Fills the category of event
+    # rows written before the column existed; logs and continues on failure.
+    from . import events
+
+    events.backfill_categories()
 
 
 def get_session() -> Iterator[Session]:

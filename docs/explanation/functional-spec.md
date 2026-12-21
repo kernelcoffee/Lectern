@@ -185,16 +185,20 @@ view — install, enable/disable, update, remove — which is why one content pi
   reason).
   Both the classic join/leave lines and the Minecraft 26.3 `System chat:` broadcasts (which
   replaced them) are recognised; a login logged twice counts once.
-- **F-EV-1 — Event timeline.** A persisted per-server event log — start/stop, crashes,
-  auto-restart attempts and give-ups, backup created/restored/failed, scheduled mod updates, and
-  failed schedule runs —
-  so incidents that only flashed by in the live console (a 3am crash, a failed nightly backup)
-  are still reviewable later. Shown as a "Recent events" panel on the Dashboard (all servers,
-  with names) and in a server's Metrics tab (that server only). Kept to the newest ~300 events
-  per server; recording failures never break the action being recorded.
+- **F-EV-1 — Event timeline.** A persisted per-server event log in six categories — lifecycle
+  (start/stop, crashes, auto-restart attempts and give-ups), backups, schedules (runs and failures),
+  players (joins and leaves), changes made in Lectern (mods, properties, settings, file-manager
+  writes, player lists, world import, version change, and so on) and console commands — so incidents
+  that only flashed by in the live console (a 3am crash, a failed nightly backup) and edits made
+  earlier are still reviewable later. Each server has a **Timeline** tab, filtered by category, with
+  older pages on request; the Dashboard's "Recent events" panel shows ten incident kinds across
+  servers. Each category is kept for a number of days (default 30) and at most 5,000 rows per server;
+  players, changes, console and successful schedule runs can be switched off. Recording failures
+  never break the action being recorded. See [Event timeline](timeline.md).
 - **F-APP-1 — App settings.** A Settings page edits app-level tunables — the file-
   manager upload limit, the world-import upload limit, the backup upload limit, the restore disk
-  reserve, and the create-form default memory for servers and for proxies — that would otherwise be
+  reserve, the create-form default memory for servers and for proxies, and the timeline's days kept
+  and record switches — that would otherwise be
   env vars / config file.
   Overrides persist server-side (the `Setting` table, layered over the env defaults) and take
   effect immediately. Deployment settings (data dir, host, port) stay env-only by design.

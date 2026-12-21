@@ -21,6 +21,11 @@ import stat as stat_mod
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # Annotation only: this module imports no database code.
+    from ..events import WriteProbe
 
 # Files larger than this aren't loaded into the editor (download instead).
 TEXT_EDIT_MAX = 1 * 1024 * 1024  # 1 MiB
@@ -131,16 +136,22 @@ def read_file(server_dir: Path, rel: str) -> dict:
     }
 
 
-def write_file(server_dir: Path, rel: str, content: str) -> None:
-    """Overwrite (or create) a text file. Its parent directory must already
-    exist within the tree; a directory can't be overwritten."""
+def write_file(server_dir: Path, rel: str, content: str) -> bool:
+    """Overwrite (or create) a text file, UTF-8. Its parent directory must
+    already exist within the tree; a directory can't be overwritten. Returns
+    False, writing nothing, when the file already holds exactly these bytes
+    (the size is compared first, so a huge file is never read for it)."""
     target = safe_path(server_dir, rel)
     _guard_mutable(server_dir, target)
     if target.is_dir():
         raise FileManagerError("A directory exists at that path", 400)
     if not target.parent.is_dir():
         raise FileManagerError("Parent directory does not exist", 400)
-    target.write_text(content)
+    data = content.encode("utf-8")
+    if target.is_file() and target.stat().st_size == len(data) and target.read_bytes() == data:
+        return False
+    target.write_bytes(data)
+    return True
 
 
 def make_dir(server_dir: Path, rel: str) -> None:
@@ -176,11 +187,13 @@ def delete(server_dir: Path, rel: str) -> None:
         target.unlink()
 
 
-def unzip(server_dir: Path, rel: str) -> int:
+def unzip(server_dir: Path, rel: str, probe: WriteProbe | None = None) -> int:
     """Extract a ``.zip`` file **in place** — its members land in the archive's
     own directory. Every member is confined to the server dir (zip-slip
     guarded), refuses to write under ``.lectern``, and the total uncompressed
-    size is capped (zip-bomb guard). Returns the number of files written."""
+    size is capped (zip-bomb guard). Returns the number of files written.
+    ``probe`` hears of every write as it happens, so a request that fails
+    partway still knows what it left behind."""
     archive = safe_path(server_dir, rel)
     if not archive.is_file():
         raise FileManagerError("Not a file", 400)
@@ -205,11 +218,21 @@ def unzip(server_dir: Path, rel: str) -> int:
             if PROTECTED in out.relative_to(base).parts:
                 raise FileManagerError(f"{PROTECTED}/ is managed by Lectern", 403)
             if info.is_dir():
-                out.mkdir(parents=True, exist_ok=True)
+                # A directory that already exists is no write.
+                if not out.is_dir():
+                    if probe is not None:
+                        probe.wrote = True
+                    out.mkdir(parents=True, exist_ok=True)
             else:
+                # Read (and CRC-check) the member before touching the disk.
+                data = zf.read(info)
+                if probe is not None:
+                    probe.wrote = True
                 out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_bytes(zf.read(info))
+                out.write_bytes(data)
                 written += 1
+                if probe is not None:
+                    probe.count += 1
     return written
 
 

@@ -1,7 +1,9 @@
 """Runtime-editable app settings (the Settings UI).
 
 A small registry of **tunables** — app-level knobs safe to change while running
-(upload caps, the restore disk reserve, the create-form default memory). Each has
+(upload caps, the restore disk reserve, the create-form default memory, the
+event timeline's retention days and record switches). A tunable is a whole
+number or a switch (``type="bool"``, stored as 0 or 1). Each has
 an env/config default (from ``config.Settings``); a UI edit persists an override in the ``Setting``
 table (key/value), so the effective value is *DB override → config default*.
 
@@ -16,7 +18,7 @@ from dataclasses import dataclass
 from sqlmodel import Session
 
 from .config import get_settings
-from .models import Setting
+from .models import Setting, SettingType
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,29 @@ class Tunable:
     maximum: int
     config_attr: str  # attribute on ``config.Settings`` giving the default
     category: str  # UI grouping
+    type: SettingType = "int"
+
+
+_DAYS_HELP = (
+    "How many days {what} stay on the timeline. Older ones are deleted "
+    "automatically within the hour."
+)
+_SWITCH_HELP = (
+    "When off, {what} are not recorded at all, so nothing done while it is off "
+    "ever shows on the timeline."
+)
+
+
+def _timeline_days(category: str, label: str, what: str) -> Tunable:
+    key = f"timeline_{category}_days"
+    return Tunable(
+        key, label, _DAYS_HELP.format(what=what), "days", 1, 365, key, "Timeline"
+    )
+
+
+def _timeline_switch(category: str, label: str, help_text: str) -> Tunable:
+    key = f"timeline_record_{category}"
+    return Tunable(key, label, help_text, "", 0, 1, key, "Timeline", type="bool")
 
 
 TUNABLES: dict[str, Tunable] = {
@@ -75,6 +100,36 @@ TUNABLES: dict[str, Tunable] = {
             "game servers (Velocity is comfortable in 512 MB).",
             "MB", 256, 8192, "default_proxy_memory_mb", "Server defaults",
         ),
+        _timeline_days("lifecycle", "Keep lifecycle events", "starts, stops and crashes"),
+        _timeline_days("backups", "Keep backup events", "backup results"),
+        _timeline_days("schedules", "Keep schedule events", "schedule runs"),
+        _timeline_days("players", "Keep player events", "player joins and leaves"),
+        _timeline_days("changes", "Keep change events", "changes made in Lectern"),
+        _timeline_days("console", "Keep console commands", "console commands"),
+        _timeline_switch(
+            "players",
+            "Record player joins and leaves",
+            _SWITCH_HELP.format(what="player joins and leaves"),
+        ),
+        _timeline_switch(
+            "changes",
+            "Record changes made in Lectern",
+            _SWITCH_HELP.format(
+                what="changes made in Lectern (mods, properties, settings, files, player "
+                "lists, …)"
+            ),
+        ),
+        _timeline_switch(
+            "console",
+            "Record console commands",
+            _SWITCH_HELP.format(what="commands typed in Lectern's console"),
+        ),
+        _timeline_switch(
+            "schedules",
+            "Record schedule runs",
+            "When off, successful schedule runs are not recorded. Failed runs are "
+            "always recorded.",
+        ),
     )
 }
 
@@ -112,6 +167,8 @@ def set_values(session: Session, updates: dict[str, int]) -> None:
             # ValueError from here to a 400, and this is input validation.
             raise ValueError(f"{tunable.label} must be a whole number")  # noqa: TRY004
         if not (tunable.minimum <= value <= tunable.maximum):
+            if tunable.type == "bool":
+                raise ValueError(f"{tunable.label} must be 0 (off) or 1 (on)")
             raise ValueError(
                 f"{tunable.label} must be between {tunable.minimum} and {tunable.maximum}"
             )

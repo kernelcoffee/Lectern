@@ -207,8 +207,8 @@ test("MSMP roster: Carpet bot spawn and kill on the newest Fabric @full", async 
   await page.getByRole("button", { name: "Backups", exact: true }).click();
   await page.getByRole("button", { name: "Create backup" }).click();
   await expect(page.getByText(/^Backup created \(/)).toBeVisible({ timeout: 120_000 });
-  await page.getByRole("button", { name: "Metrics", exact: true }).click();
-  // The events panel polls every 10 s.
+  await page.getByRole("button", { name: "Timeline", exact: true }).click();
+  // The Timeline tab polls every 10 s.
   await expect(
     page.locator("li", { hasText: "Backup created" }).filter({
       hasText: /flushed via management protocol/,

@@ -34,6 +34,7 @@ from pathlib import Path
 
 from sqlmodel import Session
 
+from ..events import WriteProbe
 from ..models import Server, ServerStatus
 from ..providers import modrinth, mojang
 from ..providers.base import download_file
@@ -80,6 +81,7 @@ async def change_version(
     loader_version: str | None = None,
     allow_downgrade: bool = False,
     backup_first: bool = True,
+    probe: WriteProbe | None = None,
 ) -> MigrationReport:
     """Move ``server`` to ``mc_version``. The server must be stopped. Runs an
     optional pre-change backup, re-provisions jar + Java, migrates content, and
@@ -87,7 +89,11 @@ async def change_version(
 
     When ``mc_version`` is the server's current version this is a **loader-only
     update**: the loader build is re-provisioned (``loader_version``, or the
-    newest when omitted) and content is left untouched — the report is empty."""
+    newest when omitted) and content is left untouched — the report is empty.
+
+    ``probe.wrote`` is set when provisioning reaches its first write in the
+    server directory, the jar download: a version or loader build that does
+    not resolve fails before it, and nothing was changed."""
     if not server.path:
         raise VersionChangeError("Server is not installed yet", 409)
     if manager.is_running(server.id):
@@ -119,8 +125,12 @@ async def change_version(
 
         await create_backup(session, server, trigger="manual")
 
+    def note_step(step: str, _message: str) -> None:
+        if probe is not None and step == install.STEP_DOWNLOADING_JAR:
+            probe.wrote = True
+
     await install.provision(
-        server, mc_version=mc_version, loader_version=loader_version
+        server, mc_version=mc_version, loader_version=loader_version, emit=note_step
     )
     if not set_status(session, server, ServerStatus.stopped.value):
         # Unchanged status: still persist what provision updated.

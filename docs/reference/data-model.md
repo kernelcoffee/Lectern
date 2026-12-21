@@ -2,7 +2,7 @@
 
 SQLModel tables in `LECTERN_DATA/lectern.sqlite`, declared in `backend/lectern/models.py`.
 
-**This page is partial.** The `ServerStat`, `ServerEvent` and `Player` tables and some columns are not
+**This page is partial.** The `ServerStat` and `Player` tables and some columns are not
 listed yet; `models.py` has them all.
 
 | Table | Fields (summary) |
@@ -11,7 +11,26 @@ listed yet; `models.py` has them all.
 | **ContentItem** | `id`, `server_id` (fk), `kind`, `source`, `project_id`, `version_id`, `slug`, `name`, `filename`, `sha512`, `channel` (release\|beta\|alpha — allowed release channel for updates), `enabled`, `installed_at` |
 | **Backup** | `id`, `server_id` (fk), `filename`, `size_bytes`, `created_at`, `trigger` (manual\|scheduled\|uploaded) |
 | **Schedule** | `id`, `server_id` (fk), `action` (start\|stop\|restart\|backup\|command\|update_mods), `cron`, `enabled` |
+| **ServerEvent** | `id` (the order), `server_id` (fk), `created_at`, `kind`, `message`, `category`, `touches_files`: see [below](#serverevent) |
 | **Setting** | `key`, `value`: overrides of the [app settings](configuration.md#app-settings) |
 
 `Server.status` is one of `installing`, `install_failed`, `stopped`, `starting`, `running`,
 `stopping` or `crashed`, and is reconciled at startup.
+
+## ServerEvent
+
+One row of a server's [event timeline](../explanation/timeline.md). `category` and `touches_files` are
+nullable columns added to existing databases at startup; the first start backfills `category` from
+`kind` and leaves `touches_files` null. The index `ix_serverevent_kind_id` on `(kind, id)` serves the
+Dashboard feed and is also created on upgrade.
+
+| Category | Kinds |
+|---|---|
+| `lifecycle` | `started`, `stopped`, `crashed` (message = exit reason), `crash_restart`, `crash_gave_up` |
+| `backups` | `backup_created`, `backup_restored`, `backup_failed` |
+| `schedules` | `schedule_ran`, `schedule_failed` |
+| `players` | `player_joined`, `player_left` (message = name, then ` (bot)` for a bot) |
+| `console` | `console_command` (message = the command text) |
+| `changes` | `content_changed`, `mods_updated`, `properties_changed`, `settings_changed`, `files_changed`, `playerlist_changed`, `player_kicked`, `world_imported`, `version_changed`, `proxy_linked`, `eula_accepted`, `schedule_changed`, `backup_deleted`, `pack_offered`, `server_cloned`, `server_created`, `change_failed` |
+
+`touches_files` is `true` or `false` on `changes` rows and null on every other row.

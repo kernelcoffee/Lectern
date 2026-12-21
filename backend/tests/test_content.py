@@ -544,17 +544,19 @@ def test_apply_updates_all_swaps_and_reports(client, engine, tmp_path, catalog):
     catalog["versions"]["P_opt"].insert(0, newer)
 
     with Session(engine) as session:
-        applied = asyncio.run(
+        run = asyncio.run(
             apply_updates_all(session, sid, tmp_path, mc_version="1.20.1")
         )
-    assert applied == ["Opt 3.0.0 → 3.1.0"]
+    assert run.summaries == ["Opt 3.0.0 → 3.1.0"]
+    assert (run.applied, run.failed_partway) == (1, 0)
     manifest = {i["project_id"]: i for i in _manifest(tmp_path)}
     assert manifest["P_opt"]["version_id"] == "V_opt_2"
     # Idempotent: nothing further to apply.
     with Session(engine) as session:
-        assert asyncio.run(
+        run = asyncio.run(
             apply_updates_all(session, sid, tmp_path, mc_version="1.20.1")
-        ) == []
+        )
+    assert (run.summaries, run.applied, run.failed_partway) == ([], 0, 0)
 
 
 # --- untrusted manifest ---------------------------------------------------------

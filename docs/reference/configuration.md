@@ -36,6 +36,26 @@ The environment variables only set their defaults (a value saved on the Settings
 The restore disk reserve is the free space a restore must leave on the disk once the backup is
 unpacked; `0` keeps only the check that the backup fits.
 
+### Timeline settings
+
+The [event timeline](../explanation/timeline.md) keeps each category for a number of days, and four
+categories can be switched off. Both are on the Settings page under **Timeline**. A switch applies to
+the next action; a days value at the next sweep (at startup, then hourly). Lifecycle and backup events
+have no switch, and a failed schedule run is recorded even with the schedule switch off.
+
+| Variable | Default | Allowed | Settings label | API key |
+|---|---|---|---|---|
+| `LECTERN_TIMELINE_LIFECYCLE_DAYS` | `30` | 1 to 365 days | Keep lifecycle events | `timeline_lifecycle_days` |
+| `LECTERN_TIMELINE_BACKUPS_DAYS` | `30` | 1 to 365 days | Keep backup events | `timeline_backups_days` |
+| `LECTERN_TIMELINE_SCHEDULES_DAYS` | `30` | 1 to 365 days | Keep schedule events | `timeline_schedules_days` |
+| `LECTERN_TIMELINE_PLAYERS_DAYS` | `30` | 1 to 365 days | Keep player events | `timeline_players_days` |
+| `LECTERN_TIMELINE_CHANGES_DAYS` | `30` | 1 to 365 days | Keep change events | `timeline_changes_days` |
+| `LECTERN_TIMELINE_CONSOLE_DAYS` | `30` | 1 to 365 days | Keep console commands | `timeline_console_days` |
+| `LECTERN_TIMELINE_RECORD_PLAYERS` | on | 0 or 1 | Record player joins and leaves | `timeline_record_players` |
+| `LECTERN_TIMELINE_RECORD_CHANGES` | on | 0 or 1 | Record changes made in Lectern | `timeline_record_changes` |
+| `LECTERN_TIMELINE_RECORD_CONSOLE` | on | 0 or 1 | Record console commands | `timeline_record_console` |
+| `LECTERN_TIMELINE_RECORD_SCHEDULES` | on | 0 or 1 | Record schedule runs | `timeline_record_schedules` |
+
 ## Host and Origin check
 
 Lectern refuses, before any route runs, every request and WebSocket handshake whose `Host` or

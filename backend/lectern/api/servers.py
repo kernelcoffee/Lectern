@@ -4,6 +4,11 @@ Creation kicks off the M3 install pipeline (download jar, provision Java, write
 config) as a background task. M4 adds process control (start/stop/restart/kill),
 EULA acceptance, and the live console WebSocket, all driven by the process
 ``manager``.
+
+Requests that change a server record one event on its timeline once they
+succeeded (``lectern.events``): names of the keys and fields changed, never
+their values. The console socket records each non-empty command the running
+server accepted.
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ from fastapi import (
 )
 from sqlmodel import Session, select
 
-from .. import app_settings
+from .. import app_settings, events
 from ..config import get_settings
 from ..content import manager as content_manager
 from ..db import get_session
@@ -62,7 +67,7 @@ from ..models import (
     WorldImportRead,
 )
 from ..providers.base import download_file
-from ..servers import msmp, velocity, world_import
+from ..servers import msmp, typed_commands, velocity, world_import
 from ..servers import properties as props
 from ..servers import stats as stats_mod
 from ..servers import version_change as version_change_mod
@@ -274,6 +279,7 @@ async def clone_server(
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Stop the server before cloning it"
         )
+    source_name = source.name
 
     name = (payload.name or "").strip() or _free_name(session, f"{source.name} copy")
     port = payload.port or _free_port(session)
@@ -332,6 +338,8 @@ async def clone_server(
         content_manager.write_manifest(dst, items)
         content_manager._sync_rows(session, clone.id, items)
 
+    # The clone's timeline starts with its origin; the source records nothing.
+    events.record(clone.id, "server_cloned", f"Cloned from {source_name}", touches_files=True)
     return clone
 
 
@@ -375,7 +383,10 @@ def accept_eula(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Server not found")
     if not server.path:
         raise HTTPException(status.HTTP_409_CONFLICT, "Server is not installed yet")
+    already = eula_accepted(Path(server.path))
     set_eula(Path(server.path), True)
+    if not already:
+        events.record(server_id, "eula_accepted", "EULA accepted", touches_files=True)
     return _detail(server)
 
 
@@ -401,6 +412,25 @@ def server_progress(
     )
 
 
+# Names of the settings fields as the timeline shows them (never the values).
+_SETTING_LABELS = {
+    "name": "name",
+    "port": "port",
+    "memory_mb": "memory",
+    "jvm_args": "JVM arguments",
+    "auto_start": "auto-start",
+    "auto_start_delay": "auto-start delay",
+    "crash_restart": "crash restart",
+    "stop_command": "stop command",
+    "shutdown_timeout": "shutdown timeout",
+    "log_retention_days": "log retention",
+    "backup_excluded": "backup exclusions",
+    "backup_max": "backups kept",
+    "backup_compress": "backup compression",
+    "backup_stop_server": "stop for backup",
+}
+
+
 @router.patch("/{server_id}", response_model=ServerDetailRead)
 async def update_server_settings(
     server_id: str,
@@ -419,6 +449,9 @@ async def update_server_settings(
 
     updates = payload.model_dump(exclude_unset=True)
     _check_conflicts(session, name=updates.get("name"), exclude_id=server_id)
+    # Before anything is applied: the fields whose value really changes.
+    changed = [key for key, value in updates.items() if getattr(server, key) != value]
+    installed = bool(server.path)
 
     if "port" in updates and server.path:
         server_dir = Path(server.path)
@@ -436,6 +469,16 @@ async def update_server_settings(
     session.add(server)
     session.commit()
     session.refresh(server)
+    if changed:
+        labels = ", ".join(_SETTING_LABELS.get(key, key) for key in changed)
+        events.record(
+            server_id,
+            "settings_changed",
+            f"Settings changed: {labels}",
+            # Only the port reaches the server directory (server.properties
+            # or velocity.toml); every other field lives on Lectern's record.
+            touches_files="port" in changed and installed,
+        )
     return _detail(server)
 
 
@@ -471,20 +514,35 @@ async def change_server_version(
     server = session.get(Server, server_id)
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Server not found")
+    old_mc, old_loader = server.mc_version, server.loader_version
+    probe = events.WriteProbe()
     try:
-        report = await version_change_mod.change_version(
-            session,
-            server,
-            mc_version=payload.mc_version,
-            loader_version=payload.loader_version,
-            allow_downgrade=payload.allow_downgrade,
-            backup_first=payload.backup_first,
-        )
+        with events.partial_failure(
+            server_id, "Version change", probe,
+            shown=(version_change_mod.VersionChangeError, ValueError),
+        ):
+            report = await version_change_mod.change_version(
+                session,
+                server,
+                mc_version=payload.mc_version,
+                loader_version=payload.loader_version,
+                allow_downgrade=payload.allow_downgrade,
+                backup_first=payload.backup_first,
+                probe=probe,
+            )
     except version_change_mod.VersionChangeError as exc:
         raise HTTPException(exc.status_code, str(exc))
     except ValueError as exc:  # jar/loader resolution failed
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc))
     session.refresh(server)
+    if server.mc_version == old_mc:
+        message = (
+            f"Loader updated on {old_mc}: {old_loader or 'none'} → "
+            f"{server.loader_version or 'none'}"
+        )
+    else:
+        message = f"Version changed: {old_mc} → {server.mc_version}"
+    events.record(server_id, "version_changed", message, touches_files=True)
     return VersionChangeRead(
         server=_detail(server),
         report=MigrationReportRead(**report.__dict__),
@@ -555,6 +613,12 @@ async def import_world(
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     finally:
         tmp.unlink(missing_ok=True)
+    events.record(
+        server_id,
+        "world_imported",
+        f"World imported ({written} files, {skipped} skipped)",
+        touches_files=True,
+    )
     return WorldImportRead(server=_detail(server), written=written, skipped=skipped)
 
 
@@ -663,6 +727,15 @@ def _unconfirmed_detail(key: str, applied: list[str], saved: list[str]) -> str:
     return " ".join(parts)
 
 
+_PROPERTIES_NAMED = 20
+
+
+def _properties_message(keys: list[str]) -> str:
+    named = ", ".join(keys[:_PROPERTIES_NAMED])
+    rest = len(keys) - _PROPERTIES_NAMED
+    return f"Properties changed: {named}" + (f" and {rest} more" if rest > 0 else "")
+
+
 @router.patch("/{server_id}/properties", response_model=PropertiesRead)
 async def patch_properties(
     server_id: str,
@@ -764,6 +837,13 @@ async def patch_properties(
         server.port = int(new_port)
         session.add(server)
         session.commit()
+    # Recorded before a 504 too: the file has been written by then. Keys
+    # only: a value (rcon.password, the management secret) never enters it.
+    changed = sorted(key for key in normalized if before.get(key) != file_props.get(key))
+    if changed:
+        events.record(
+            server_id, "properties_changed", _properties_message(changed), touches_files=True
+        )
     if unconfirmed_error is not None:
         raise unconfirmed_error
 
@@ -874,13 +954,30 @@ async def delete_server(
     shutil.rmtree(get_settings().servers_dir / server_id, ignore_errors=True)
     session.delete(server)
     session.commit()
+    # Batched deletes and commits: off the event loop, like the sweep.
+    await asyncio.to_thread(events.delete_for_server, server_id)
 
 
 @console_router.websocket("/ws/servers/{server_id}/console")
-async def console_ws(websocket: WebSocket, server_id: str) -> None:
+async def console_ws(
+    websocket: WebSocket, server_id: str, session: Session = Depends(get_session)
+) -> None:
     """Replay console history, stream live output, and forward inbound text as
-    console commands to the server's stdin."""
+    console commands to the server's stdin. Once the running server accepted
+    a message, its non-empty text is recorded as ``console_command``, except
+    the whitelist, op, deop, ban, pardon and kick lines, which are Changes
+    (``servers/typed_commands.py``)."""
     await websocket.accept()
+    server = session.get(Server, server_id)
+    # Lines are Changes only on an installed game server (a proxy has no
+    # player lists and no player events, user decision 10).
+    server_dir = (
+        Path(server.path)
+        if server is not None and server.path and not is_proxy_type(server.type)
+        else None
+    )
+    # Idle sockets must not pin a pooled SQLite connection.
+    session.close()
     hub = manager.hub
     for line in hub.history(server_id):
         await websocket.send_text(line)
@@ -892,15 +989,30 @@ async def console_ws(websocket: WebSocket, server_id: str) -> None:
             await websocket.send_text(await queue.get())
 
     forward_task = asyncio.create_task(forward())
+    # One per message with list commands, each ending within the apply timeout
+    # (typed_commands.APPLY_TIMEOUT).
+    watchers = typed_commands.ListWatchers()
     try:
         while True:
             command = await websocket.receive_text()
-            with contextlib.suppress(ManagerError):
+            # Never raises: a failure leaves all of the text plain console text.
+            typed = typed_commands.inspect(server_id, server_dir, command)
+            try:
                 await manager.send(server_id, command)
+            except ManagerError:
+                continue  # not running (or unknown): nothing sent, nothing recorded
+            # Recorded as received; the clamp only bounds the stored copy.
+            if typed.console_text.strip():
+                events.record(server_id, "console_command", typed.console_text)
+            typed_commands.record_kicks(server_id, typed)
+            if server_dir is not None:
+                watchers.watch(server_id, server_dir, typed, console_fallback=True)
     except WebSocketDisconnect:
-        pass
+        # A list change typed just before the close is still recorded.
+        await watchers.drain()
     finally:
         forward_task.cancel()
+        watchers.cancel()
         hub.unsubscribe(server_id, queue)
 
 

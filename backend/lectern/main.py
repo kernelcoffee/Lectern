@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
 from uvicorn.logging import DefaultFormatter
 
-from . import __version__, backups
+from . import __version__, backups, events
 from .api import backups as backups_api
 from .api import catalog as catalog_api
 from .api import content as content_api
@@ -151,6 +151,8 @@ async def lifespan(app: FastAPI):
         scheduler_service.start()
         # Persist resource samples for CPU/mem/player history graphs (M11).
         stats_sampler.start()
+        # Timeline retention: a sweep now, then hourly (events.py).
+        events.sweeper.start()
         yield
         # Shutdown: stop firing schedules, then stop every server we own the
         # way the Stop button does, all at once (each with its own stop
@@ -158,6 +160,7 @@ async def lifespan(app: FastAPI):
         # started. Docker's stop grace period must outlast the longest of
         # those timeouts.
         await stats_sampler.stop()
+        await events.sweeper.stop()
         scheduler_service.shutdown()
         await manager.shutdown()
 

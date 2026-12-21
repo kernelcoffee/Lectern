@@ -11,7 +11,9 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 
+from pydantic import field_validator
 from sqlmodel import Field, SQLModel
 
 
@@ -24,6 +26,25 @@ def _now() -> datetime:
 
 
 # --- Enumerations (validation / OpenAPI; stored as strings) ---------------
+
+
+class EventCategory(enum.StrEnum):
+    """The six categories of the event timeline (``ServerEvent.category``);
+    the one definition the writer, the reader and the schemas share."""
+
+    lifecycle = "lifecycle"
+    backups = "backups"
+    schedules = "schedules"
+    players = "players"
+    changes = "changes"
+    console = "console"
+
+
+EVENT_CATEGORIES: tuple[str, ...] = tuple(c.value for c in EventCategory)
+
+# How a tunable of the Settings page is edited: a whole number, or a switch
+# stored as 0 (off) or 1 (on).
+SettingType = Literal["int", "bool"]
 
 
 class ServerType(str, enum.Enum):
@@ -160,14 +181,18 @@ class ServerStat(SQLModel, table=True):
 
 
 class ServerEvent(SQLModel, table=True):
-    """One row in a server's persisted event timeline (day-2 ops).
+    """One row in a server's persisted event timeline (docs/explanation/timeline.md).
 
-    The live console shows what's happening; this remembers what *happened* —
-    lifecycle transitions, crash restarts, backup and schedule outcomes — so a
-    3am crash or a failed nightly backup is still reviewable in the morning.
-    ``kind`` is one of: started | stopped | crashed | crash_restart |
-    crash_gave_up | backup_created | backup_restored | backup_failed |
-    schedule_failed. Pruned to a per-server cap; integer PK like ServerStat.
+    The live console shows what's happening; this remembers what *happened*,
+    so a 3am crash or a failed nightly backup is still reviewable in the
+    morning. ``category`` is one of ``EVENT_CATEGORIES`` (lifecycle, backups,
+    schedules, players, changes, console); the kinds of each are listed in
+    ``events.KINDS``. ``touches_files`` is true when Lectern wrote in the
+    server directory, false when only Lectern's own configuration changed,
+    and null when unknown or not applicable (every row written before the
+    column existed). Rows are never updated; ``id`` is the order of the
+    timeline (``created_at`` is for display) and retention is applied by the
+    sweep in ``events.py``, per category.
     """
 
     id: int | None = Field(default=None, primary_key=True)
@@ -175,6 +200,8 @@ class ServerEvent(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_now, index=True)
     kind: str
     message: str = ""
+    category: str | None = Field(default=None)
+    touches_files: bool | None = Field(default=None)
 
 
 class Schedule(SQLModel, table=True):
@@ -446,13 +473,22 @@ class PlayerListAddRequest(SQLModel):
 
 
 class ServerEventRead(SQLModel):
-    """One timeline event, newest-first in listings."""
+    """One timeline event, newest id first in listings."""
 
     id: int
     server_id: str
     created_at: datetime
     kind: str
     message: str
+    category: EventCategory
+    touches_files: bool | None = None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def _known_category(cls, value: object) -> object:
+        # A row written by an older build (NULL) or by a newer one (a category
+        # this build does not know) is shown under lifecycle, never a 500.
+        return value if value in EVENT_CATEGORIES else "lifecycle"
 
 
 class EventWithServerRead(ServerEventRead):
@@ -490,6 +526,7 @@ class SettingRead(SQLModel):
     min: int
     max: int
     category: str
+    type: SettingType
 
 
 class FileEntryRead(SQLModel):

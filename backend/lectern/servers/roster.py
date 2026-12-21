@@ -25,6 +25,11 @@ clears it.
 Names from the protocol are held to the same pattern as console names, so a
 roster key never carries selector syntax (``@a``) into a console command.
 
+``on_change`` (optional) hears each membership transition once: an entry
+created by ``joined()``, an entry removed by ``left()`` or dropped by
+``sync()``. The process layer turns them into timeline events; this module
+stays free of database code.
+
 Artificial players (Carpet's ``/player`` bots and the like) are first-class
 here: they join over a non-network connection, which the login line exposes as
 ``Name[local] logged in`` instead of ``Name[/ip:port] logged in`` — that is the
@@ -62,7 +67,9 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
 
 # Vanilla names are [A-Za-z0-9_]{3,16}; be a little laxer (dots, dashes, any
 # length ≥1) for offline-mode servers and creatively-named bots.
@@ -93,6 +100,10 @@ class OnlinePlayer:
     joined_at: float  # wall-clock, for "online for …" display
 
 
+# A membership transition reported to ``Roster.on_change``.
+RosterChange = Literal["joined", "left"]
+
+
 @dataclass
 class Roster:
     players: dict[str, OnlinePlayer] = field(default_factory=dict)
@@ -103,6 +114,12 @@ class Roster:
     # Names whose latest login line was ``[local]``; outlives the entry (see
     # the merge rules above) and is cleared only by a network login line.
     _bots: set[str] = field(default_factory=set)
+    # Told of every membership transition: a name added ("joined") or an
+    # entry removed ("left", with the bot flag as it stood at removal). Not
+    # for repeated reports of the same arrival or departure.
+    on_change: Callable[[RosterChange, OnlinePlayer], None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     # --- source-agnostic mutators ---------------------------------------------
 
@@ -116,20 +133,29 @@ class Roster:
         uuid = _undash(uuid) or self._uuids.get(name)
         bot = name in self._bots
         entry = self.players.get(name)
+        created = entry is None
         if entry is None:
-            self.players[name] = OnlinePlayer(
-                name=name, uuid=uuid, bot=bot, joined_at=time.time()
-            )
+            entry = OnlinePlayer(name=name, uuid=uuid, bot=bot, joined_at=time.time())
+            self.players[name] = entry
         else:
             entry.uuid = entry.uuid or uuid
             entry.bot = entry.bot or bot
         self._uuids.pop(name, None)
         self._logins.discard(name)
+        if created and self.on_change is not None:
+            self.on_change("joined", entry)
 
     def left(self, name: str) -> None:
-        self.players.pop(name, None)
         self._uuids.pop(name, None)
         self._logins.discard(name)
+        self._remove(name)
+
+    def _remove(self, name: str) -> None:
+        """Drop ``name``'s entry; report the departure only when there was
+        one (a departure is often reported more than once)."""
+        entry = self.players.pop(name, None)
+        if entry is not None and self.on_change is not None:
+            self.on_change("left", entry)
 
     def sync(self, players: list[dict]) -> None:
         """Authoritative snapshot (``minecraft:players``: ``[{id, name}]``):
@@ -142,7 +168,7 @@ class Roster:
             self.joined(player["name"], uuid if isinstance(uuid, str) else None)
             names.add(player["name"])
         for name in [n for n in self.players if n not in names]:
-            del self.players[name]
+            self._remove(name)
 
     # --- console -----------------------------------------------------------------
 

@@ -5,6 +5,11 @@ Every path is confined to the server directory by ``servers/files.py``
 uploads/downloads. Edits are allowed while the server runs (they apply at the
 next start, same as Properties) — only the delete/rename/write guards on the
 root and ``.lectern/`` restrict what can change.
+
+Every write that changed something is recorded on the timeline once it
+succeeded (``events.record_file_change``, which merges a burst of them into
+one event), named by its path relative to the server directory. A save of
+identical content changes nothing and records nothing.
 """
 
 from __future__ import annotations
@@ -16,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from sqlmodel import Session
 
-from .. import app_settings
+from .. import app_settings, events
 from ..db import get_session
 from ..models import (
     DirListingRead,
@@ -45,6 +50,17 @@ def _server_dir(server_id: str, session: Session) -> Path:
 
 def _handle(exc: fm.FileManagerError) -> HTTPException:
     return HTTPException(exc.status_code, str(exc))
+
+
+# A path in a timeline message is cut to this many characters.
+_PATH_SHOWN = 200
+
+
+def _shown(server_dir: Path, target: Path) -> str:
+    """A confined, resolved target as the timeline shows it: relative to the
+    server directory, POSIX separators, cut to ``_PATH_SHOWN``."""
+    rel = target.relative_to(server_dir.resolve()).as_posix()
+    return rel if len(rel) <= _PATH_SHOWN else f"{rel[:_PATH_SHOWN]}…"
 
 
 @router.get("", response_model=DirListingRead)
@@ -83,9 +99,12 @@ def write_content(
 ) -> None:
     server_dir = _server_dir(server_id, session)
     try:
-        fm.write_file(server_dir, path, payload.content)
+        target = fm.safe_path(server_dir, path)
+        changed = fm.write_file(server_dir, path, payload.content)
     except fm.FileManagerError as exc:
         raise _handle(exc)
+    if changed:
+        events.record_file_change(server_id, f"Saved {_shown(server_dir, target)}")
 
 
 @router.post("/dir", status_code=status.HTTP_201_CREATED)
@@ -94,9 +113,11 @@ def make_dir(
 ) -> dict:
     server_dir = _server_dir(server_id, session)
     try:
+        target = fm.safe_path(server_dir, payload.path)
         fm.make_dir(server_dir, payload.path)
     except fm.FileManagerError as exc:
         raise _handle(exc)
+    events.record_file_change(server_id, f"Created directory {_shown(server_dir, target)}")
     return {"path": payload.path}
 
 
@@ -106,21 +127,36 @@ def rename(
 ) -> None:
     server_dir = _server_dir(server_id, session)
     try:
+        src = fm.safe_path(server_dir, payload.path)
+        dst = fm.safe_path(server_dir, payload.to)
         fm.rename(server_dir, payload.path, payload.to)
     except fm.FileManagerError as exc:
         raise _handle(exc)
+    events.record_file_change(
+        server_id, f"Renamed {_shown(server_dir, src)} to {_shown(server_dir, dst)}"
+    )
 
 
 @router.post("/unzip", status_code=status.HTTP_201_CREATED)
 async def unzip(
     server_id: str, payload: UnzipRequest, session: Session = Depends(get_session)
 ) -> dict:
-    """Extract a zip file in place (into its own directory)."""
+    """Extract a zip file in place (into its own directory). One that fails
+    after extracting some files records ``change_failed``."""
     server_dir = _server_dir(server_id, session)
+    probe = events.WriteProbe()
     try:
-        written = await asyncio.to_thread(fm.unzip, server_dir, payload.path)
+        archive = fm.safe_path(server_dir, payload.path)
+        label = _shown(server_dir, archive)
+        with events.partial_failure(
+            server_id, f"Unzip of {label}", probe, shown=(fm.FileManagerError,)
+        ):
+            written = await asyncio.to_thread(fm.unzip, server_dir, payload.path, probe)
     except fm.FileManagerError as exc:
         raise _handle(exc)
+    if written:
+        plural = "file" if written == 1 else "files"
+        events.record_file_change(server_id, f"Unzipped {label} ({written} {plural})")
     return {"extracted": written}
 
 
@@ -130,9 +166,11 @@ def delete(
 ) -> None:
     server_dir = _server_dir(server_id, session)
     try:
+        target = fm.safe_path(server_dir, path)
         fm.delete(server_dir, path)
     except fm.FileManagerError as exc:
         raise _handle(exc)
+    events.record_file_change(server_id, f"Deleted {_shown(server_dir, target)}")
 
 
 @router.get("/download")
@@ -179,4 +217,5 @@ async def upload(
         except fm.FileManagerError as exc:
             raise _handle(exc)
         up.path.replace(dest)
-        return {"name": dest.name, "size": up.size}
+    events.record_file_change(server_id, f"Uploaded {_shown(server_dir, dest)}")
+    return {"name": dest.name, "size": up.size}

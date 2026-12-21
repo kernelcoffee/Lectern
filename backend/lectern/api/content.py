@@ -6,6 +6,12 @@ toggle/remove/update operate on one server and are guarded by its existence
 and installed state. Installs run inline in the request — mod files are small
 and the UI shows a busy state; the dependency closure is returned so the
 frontend can surface what else was pulled in.
+
+A request that changed the server records one ``content_changed`` (or
+``pack_offered``) on the timeline once it succeeded, ``touches_files`` true:
+even a channel or pin change rewrites ``.lectern/manifest.json``, which lives
+in the server directory. A request that changed nothing records nothing; one
+that failed after it already removed or wrote files records ``change_failed``.
 """
 
 from __future__ import annotations
@@ -17,6 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, stat
 from fastapi.responses import FileResponse
 from sqlmodel import Session, select
 
+from .. import events
 from ..content import manager as content
 from ..content import mrpack as mrpack_mod
 from ..content import resourcepacks as rp
@@ -40,6 +47,7 @@ from ..providers import modrinth
 from ..providers import vanillatweaks as vt
 from ..providers.base import ChecksumMismatch
 from ..providers.vanillatweaks import VanillaTweaksError
+from ..servers import properties as props
 
 router = APIRouter(prefix="/api", tags=["content"])
 
@@ -66,6 +74,33 @@ def _get_server(server_id: str, session: Session) -> Server:
     if server is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Server not found")
     return server
+
+
+def _plural(count: int, one: str, many: str) -> str:
+    return f"{count} {one if count == 1 else many}"
+
+
+def _manifest_entry(server_dir: Path, item_id: str) -> dict | None:
+    """An item as the manifest (the source of truth) holds it before a
+    change, for the timeline's before/after comparison."""
+    return next((i for i in content.read_manifest(server_dir) if i.get("id") == item_id), None)
+
+
+def _installed_message(rows: list[ContentItem], project_ref: str) -> str:
+    root = next((r for r in rows if project_ref in (r.project_id, r.slug)), rows[0])
+    deps = len(rows) - 1
+    if deps == 0:
+        return f"Installed {root.name}"
+    return f"Installed {root.name} and {_plural(deps, 'dependency', 'dependencies')}"
+
+
+def _offered_pack(server_dir: Path) -> tuple[str, str]:
+    """The (resource-pack, resource-pack-sha1) pair the server offers now,
+    empty strings for none. Refuses a server.properties symlinked out of the
+    server directory first, as the write that follows would (400)."""
+    props.properties_file(server_dir)
+    current = props.read_properties(server_dir)
+    return current.get("resource-pack") or "", current.get("resource-pack-sha1") or ""
 
 
 def _content_context(server: Server) -> tuple[list[str] | None, Path]:
@@ -189,24 +224,36 @@ async def install_content(
     Returns every item the operation added or replaced."""
     server = _get_server(server_id, session)
     loader, server_dir = _content_context(server)
+    probe = events.WriteProbe()
     try:
-        return await content.install(
-            session,
-            server_id,
-            server_dir,
-            project_id=body.project_id,
-            source_key=body.source,
-            version_id=body.version_id,
-            loader=loader,
-            mc_version=server.mc_version,
-            channel=body.channel.value,
-            include_optional_deps=body.include_optional_deps,
-            kind=body.kind,
-        )
+        with events.partial_failure(
+            server_id, f"Install of {body.project_id}", probe,
+            shown=(ContentError, ChecksumMismatch),
+        ):
+            rows = await content.install(
+                session,
+                server_id,
+                server_dir,
+                project_id=body.project_id,
+                source_key=body.source,
+                version_id=body.version_id,
+                loader=loader,
+                mc_version=server.mc_version,
+                channel=body.channel.value,
+                include_optional_deps=body.include_optional_deps,
+                kind=body.kind,
+                probe=probe,
+            )
     except ContentError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     except ChecksumMismatch as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+    if rows:
+        events.record(
+            server_id, "content_changed", _installed_message(rows, body.project_id),
+            touches_files=True,
+        )
+    return rows
 
 
 @router.get(
@@ -243,8 +290,9 @@ async def patch_content(
 ) -> ContentItem:
     server = _get_server(server_id, session)
     _, server_dir = _content_context(server)
+    before = _manifest_entry(server_dir, item_id)
     try:
-        return await content.patch_item(
+        row = await content.patch_item(
             session,
             server_id,
             server_dir,
@@ -255,6 +303,17 @@ async def patch_content(
         )
     except ContentError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    if before is not None:
+        phrases: list[str] = []
+        if row.enabled != before.get("enabled", True):
+            phrases.append(f"{'Enabled' if row.enabled else 'Disabled'} {row.name}")
+        if row.channel != before.get("channel", ReleaseChannel.release.value):
+            phrases.append(f"{row.name}: update channel set to {row.channel}")
+        if row.pinned != before.get("pinned", False):
+            phrases.append(f"{'Pinned' if row.pinned else 'Unpinned'} {row.name}")
+        if phrases:
+            events.record(server_id, "content_changed", "; ".join(phrases), touches_files=True)
+    return row
 
 
 @router.post(
@@ -272,15 +331,22 @@ async def update_content(
     older; a chosen build pins the item so update checks skip it)."""
     server = _get_server(server_id, session)
     _, server_dir = _content_context(server)
+    before = _manifest_entry(server_dir, item_id)
+    probe = events.WriteProbe()
     try:
-        return await content.apply_update(
-            session,
-            server_id,
-            server_dir,
-            item_id,
-            mc_version=server.mc_version,
-            version_id=body.version_id if body else None,
-        )
+        with events.partial_failure(
+            server_id, f"Update of {before.get('name') if before else item_id}", probe,
+            shown=(ContentError, ChecksumMismatch),
+        ):
+            row = await content.apply_update(
+                session,
+                server_id,
+                server_dir,
+                item_id,
+                mc_version=server.mc_version,
+                version_id=body.version_id if body else None,
+                probe=probe,
+            )
     except ContentError as exc:
         code = (
             status.HTTP_404_NOT_FOUND
@@ -290,6 +356,16 @@ async def update_content(
         raise HTTPException(code, str(exc)) from exc
     except ChecksumMismatch as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+    if before is not None:
+        message = None
+        if row.version_id != before.get("version_id"):
+            old = before.get("version_number") or before.get("version_id") or "?"
+            message = f"Updated {row.name} {old} → {row.version_number or row.version_id}"
+        elif row.pinned != before.get("pinned", False):
+            message = f"{'Pinned' if row.pinned else 'Unpinned'} {row.name}"
+        if message is not None:
+            events.record(server_id, "content_changed", message, touches_files=True)
+    return row
 
 
 @router.delete(
@@ -303,10 +379,13 @@ async def delete_content(
 ) -> None:
     server = _get_server(server_id, session)
     _, server_dir = _content_context(server)
+    before = _manifest_entry(server_dir, item_id)
     try:
         await content.remove(session, server_id, server_dir, item_id)
     except ContentError as exc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    name = before.get("name") if before is not None else None
+    events.record(server_id, "content_changed", f"Removed {name or item_id}", touches_files=True)
 
 
 # --- modpacks (M8) -----------------------------------------------------------
@@ -331,18 +410,33 @@ async def import_modpack(
         raise HTTPException(
             status.HTTP_413_CONTENT_TOO_LARGE, "Modpack exceeds 500 MB"
         )
+    probe = events.WriteProbe()
     try:
-        return await mrpack_mod.import_mrpack(
-            session,
-            server_id,
-            server_dir,
-            data,
-            include_client_only=include_client_only,
-        )
+        with events.partial_failure(
+            server_id, "Modpack import", probe, shown=(MrpackError, ChecksumMismatch)
+        ):
+            summary = await mrpack_mod.import_mrpack(
+                session,
+                server_id,
+                server_dir,
+                data,
+                include_client_only=include_client_only,
+                probe=probe,
+            )
     except MrpackError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
     except ChecksumMismatch as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
+    pack = " ".join(
+        part for part in (str(summary["pack_name"]), str(summary["pack_version"])) if part
+    )
+    events.record(
+        server_id,
+        "content_changed",
+        f"Imported modpack {pack}: {_plural(summary['installed'], 'item', 'items')}",
+        touches_files=True,
+    )
+    return summary
 
 
 # --- resource packs (M7) -----------------------------------------------------
@@ -399,6 +493,10 @@ async def install_vanillatweaks(
     _, server_dir = _content_context(server)
     packs = body.packs
     pack_type = body.pack_type
+    # An unchanged selection hands back the items already installed: nothing
+    # changed, nothing to record.
+    ids_before = {i.get("id") for i in content.read_manifest(server_dir)}
+    probe = events.WriteProbe()
     try:
         if body.share_code:
             definition = await vt.resolve_share_code(body.share_code.strip())
@@ -408,18 +506,31 @@ async def install_vanillatweaks(
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST, "No packs selected"
             )
-        return await rp.install_vanillatweaks(
-            session,
-            server_id,
-            server_dir,
-            packs=packs,
-            mc_version=server.mc_version,
-            pack_type=pack_type,
-        )
+        with events.partial_failure(
+            server_id, "Vanilla Tweaks install", probe,
+            shown=(VanillaTweaksError, ResourcePackError),
+        ):
+            rows = await rp.install_vanillatweaks(
+                session,
+                server_id,
+                server_dir,
+                packs=packs,
+                mc_version=server.mc_version,
+                pack_type=pack_type,
+                probe=probe,
+            )
     except VanillaTweaksError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
     except ResourcePackError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if any(row.id not in ids_before for row in rows):
+        events.record(
+            server_id,
+            "content_changed",
+            f"Installed Vanilla Tweaks {pack_type} ({_plural(len(rows), 'item', 'items')})",
+            touches_files=True,
+        )
+    return rows
 
 
 @router.post(
@@ -442,7 +553,7 @@ async def upload_content(
             status.HTTP_413_CONTENT_TOO_LARGE, "Pack exceeds 100 MB"
         )
     try:
-        return await rp.install_upload(
+        row = await rp.install_upload(
             session,
             server_id,
             server_dir,
@@ -452,6 +563,9 @@ async def upload_content(
         )
     except ResourcePackError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    what = "datapack" if row.kind == "datapack" else "resource pack"
+    events.record(server_id, "content_changed", f"Uploaded {what} {row.name}", touches_files=True)
+    return row
 
 
 @router.get("/servers/{server_id}/content/{item_id}/file")
@@ -497,6 +611,7 @@ async def set_server_pack(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Content item not found")
     if item.kind != "resourcepack":
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Not a resource pack")
+    item_name = item.name
 
     if body.enabled:
         try:
@@ -511,8 +626,17 @@ async def set_server_pack(
         sha1 = await asyncio.to_thread(rp.sha1_of, path)
         # The file lock may wait on a properties PATCH: free the connection.
         session.close()
+        offered = _offered_pack(server_dir)
         await rp.set_server_resource_pack(server_dir, url=url, sha1=sha1)
+        if offered != (url, sha1):
+            events.record(
+                server_id, "pack_offered", f"Resource pack offered: {item_name}",
+                touches_files=True,
+            )
         return {"resource_pack": url, "resource_pack_sha1": sha1}
     session.close()
+    offered = _offered_pack(server_dir)
     await rp.set_server_resource_pack(server_dir, url="", sha1="")
+    if offered != ("", ""):
+        events.record(server_id, "pack_offered", "Resource pack offer cleared", touches_files=True)
     return {"resource_pack": None, "resource_pack_sha1": None}

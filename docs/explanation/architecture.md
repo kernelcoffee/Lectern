@@ -76,6 +76,8 @@ content/
   resourcepacks.py Vanilla Tweaks generation + pack.mcmeta parsing.
 backups.py         Zip, list, restore, upload and prune.
 scheduler.py       APScheduler wiring from Schedule rows.
+events.py          Event timeline: record, burst merge, hourly retention sweep
+                   (see explanation/timeline.md).
 providers/         httpx clients: mojang, fabric, quilt, neoforge, forge, papermc,
                    modrinth, vanillatweaks, adoptium, avatars.
 api/               Routers: servers, content, catalog, backups, schedules,
@@ -97,8 +99,9 @@ api/               Routers: servers, content, catalog, backups, schedules,
   (`lib/msmp.ts` `msmpPollInterval`: 5 s while connecting, 15 s once connected), so the
   management-protocol chip and the Players tab's source line follow a late connect or a drop.
 - Pages: **Dashboard**, **New server**, **Players**, **Settings** and **Server detail** with tabs:
-  Console, Metrics, Players, Mods, Resource packs, Datapacks, Backups, Schedule, Files, Version and
-  Properties. A proxy has a Proxy tab in place of the game-server ones.
+  Console, Metrics, Timeline, Players, Mods, Resource packs, Datapacks, Backups, Schedule, Files,
+  Version and Properties. A proxy has a Proxy tab in place of the game-server ones, and also gets
+  Timeline, without the Players chip.
 
 ## Extensibility
 
