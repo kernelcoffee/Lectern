@@ -469,14 +469,20 @@ async def test_client_never_logs_the_secret(fake_msmp, caplog):
     await client.close()
     client = MsmpClient("s", fake_msmp.port, "c" * 40)
     await client.start()
-    assert await _wait_for(lambda: fake_msmp.rejected >= 1)
-    await client.close()
-    client_records = [r for r in caplog.records if not r.name.startswith("websockets.server")]
-    assert any("connected on port" in r.getMessage() for r in client_records)
-    assert any("HTTP 401" in r.getMessage() for r in client_records)
-    assert not any(
-        SECRET in r.getMessage() or "c" * 40 in r.getMessage() for r in client_records
+
+    def client_records() -> list[logging.LogRecord]:
+        return [r for r in caplog.records if not r.name.startswith("websockets.server")]
+
+    # The fake counts the rejection before its 401 reaches the client, so wait
+    # for the client's own log line: closing earlier cancels it mid-handshake.
+    assert await _wait_for(
+        lambda: any("HTTP 401" in r.getMessage() for r in client_records())
     )
+    assert fake_msmp.rejected >= 1
+    await client.close()
+    records = client_records()
+    assert any("connected on port" in r.getMessage() for r in records)
+    assert not any(SECRET in r.getMessage() or "c" * 40 in r.getMessage() for r in records)
 
 
 async def test_client_call_errors(fake_msmp):
