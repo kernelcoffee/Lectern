@@ -1,7 +1,8 @@
 // Metrics tab (M11) — full-page resource monitoring: on-disk size + CPU /
 // memory / players history. Sampled server-side on a ~30s timer (see
 // stats_sampler.py); this polls the history + size and redraws. Shown even when
-// stopped, so past usage and disk size stay visible.
+// stopped, so past usage and disk size stay visible. Events (crashes, backups,
+// changes) are on the Timeline tab, not here.
 //
 // Each chart is a single series titled by its metric, so color isn't
 // distinguishing series *within* a chart — the three hues (blue/aqua/yellow)
@@ -16,7 +17,6 @@ import {
   ServerSize,
   StatSample,
 } from "../../api/servers";
-import EventsPanel from "../../components/EventsPanel";
 
 const SURFACE = "#0f172a"; // page background — the ring color on marks
 const GRID = "#1e293b";
@@ -142,8 +142,6 @@ export default function MonitorPanel({ serverId }: { serverId: string }) {
           />
         </div>
       )}
-
-      <EventsPanel serverId={serverId} />
     </section>
   );
 }

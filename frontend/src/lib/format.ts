@@ -16,3 +16,28 @@ export function formatBytes(bytes: number): string {
 export function parseUtc(iso: string): Date {
   return new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : iso + "Z");
 }
+
+/**
+ * Backend timestamp → the UTC instant as a full ISO string with its zone
+ * ("2026-12-18T12:00:00.000Z"), for a `<time dateTime>` attribute: a naive
+ * value there would read as a floating local time. A value that does not
+ * parse is returned unchanged rather than throwing during render.
+ */
+export function utcDateTime(iso: string): string {
+  const d = parseUtc(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toISOString();
+}
+
+/**
+ * Backend timestamp → short relative time ("just now", "5m ago", "3h ago",
+ * "2d ago"), or the local date once it is a week old. `now` is for tests.
+ */
+export function timeAgo(iso: string, now: number = Date.now()): string {
+  const then = parseUtc(iso);
+  const mins = Math.round((now - then.getTime()) / 60000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins}m ago`;
+  if (mins < 60 * 24) return `${Math.round(mins / 60)}h ago`;
+  if (mins < 60 * 24 * 7) return `${Math.round(mins / (60 * 24))}d ago`;
+  return then.toLocaleDateString();
+}
