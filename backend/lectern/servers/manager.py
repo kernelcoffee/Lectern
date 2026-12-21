@@ -33,6 +33,7 @@ from ..servers.types import is_proxy_type
 from ..ws import ConsoleHub
 from . import msmp
 from .process import ServerProcess, StopOutcome
+from .roster import OnlinePlayer, RosterChange
 from .status import set_status
 
 log = logging.getLogger(__name__)
@@ -175,6 +176,23 @@ class ServerManager:
                 )
                 asyncio.create_task(self._delayed_restart(server_id))
 
+    def _on_player(
+        self,
+        server_id: str,
+        change: RosterChange,
+        player: OnlinePlayer,
+        *,
+        source: ServerProcess,
+    ) -> None:
+        """Record a join or leave the roster of the registered process saw;
+        one reported by a superseded process is dropped (as in ``_on_state``).
+        Nothing is invented at a stop, a crash or a kill: only what the
+        server itself reported."""
+        if self._procs.get(server_id) is not source:
+            return
+        kind = "player_joined" if change == "joined" else "player_left"
+        events.record(server_id, kind, f"{player.name} (bot)" if player.bot else player.name)
+
     def reset_crash_count(self, server_id: str) -> None:
         """Forget crash history — called on a user-initiated start so a server
         that exhausted its auto-restarts gets a fresh set of attempts."""
@@ -268,6 +286,9 @@ class ServerManager:
         async def on_state(sid: str, status: str, detail: str = "") -> None:
             await self._on_state(sid, status, detail, source=proc)
 
+        def on_player(sid: str, change: RosterChange, player: OnlinePlayer) -> None:
+            self._on_player(sid, change, player, source=proc)
+
         proc = ServerProcess(
             server_id, argv, cwd, self.hub, on_state, ready_marker=ready_marker,
             msmp=(
@@ -275,6 +296,8 @@ class ServerManager:
                 if endpoint is not None
                 else None
             ),
+            # A proxy's output is not a game server's: no player events.
+            on_player=None if proxy else on_player,
         )
         if msmp_failure is not None:
             self.hub.publish(server_id, msmp_failure)

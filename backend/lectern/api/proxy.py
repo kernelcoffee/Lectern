@@ -16,6 +16,11 @@ side effects the proxy model demands:
 Backends are addressed as ``127.0.0.1:{port}`` — Lectern runs every server
 process on the same host, and unpublished backend ports being unreachable
 from the LAN (only via the proxy) is exactly the topology you want.
+
+Every server a link request changed records one ``proxy_linked`` on its
+timeline (the proxy when its links or their order changed, each backend
+newly linked, moved or unlinked), also when the request fails after an
+earlier backend was already changed.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import Session, select
 
+from .. import events
 from ..content import manager as content
 from ..content.manager import ContentError
 from ..db import get_session
@@ -113,10 +119,9 @@ def get_proxy_links(server_id: str, session: Session = Depends(get_session)) -> 
 async def _prepare_backend(
     session: Session, backend: Server, secret: str, warnings: list[str]
 ) -> None:
-    """Side effects for a newly-linked backend: offline-mode + forwarding."""
+    """Forwarding for a newly-linked backend, once the caller has set its
+    offline mode."""
     backend_dir = Path(backend.path)
-    await props.edit_properties(backend_dir, {"online-mode": "false"})
-
     if backend.type in _FORWARDING_MOD_TYPES:
         try:
             await content.install(
@@ -167,7 +172,39 @@ async def set_proxy_links(
     if not isinstance(ids, list):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "server_ids must be a list")
 
-    previously_linked = set(velocity.linked_servers(proxy_dir).values())
+    links_before = velocity.linked_servers(proxy_dir)
+    previously_linked = set(links_before.values())
+    try_before = _try_order(proxy_dir, links_before)
+    # server id -> what this request changed on it, recorded in the finally
+    # below so a 404 or 409 raised after an earlier backend was moved or
+    # prepared still leaves that backend's event.
+    changed: dict[str, str] = {}
+    try:
+        return await _apply_links(
+            session, proxy, ids, previously_linked, links_before, try_before, changed
+        )
+    finally:
+        for changed_id, message in changed.items():
+            events.record(changed_id, "proxy_linked", message, touches_files=True)
+
+
+def _try_order(proxy_dir: Path, links: dict[str, str]) -> list[str]:
+    config = velocity.read_config(proxy_dir)
+    return [str(n) for n in (config.get("servers") or {}).get("try", []) if str(n) in links]
+
+
+async def _apply_links(
+    session: Session,
+    proxy: Server,
+    ids: list,
+    previously_linked: set[str],
+    links_before: dict[str, str],
+    try_before: list[str],
+    changed: dict[str, str],
+) -> dict:
+    """The body of ``set_proxy_links``; fills ``changed`` as it goes."""
+    proxy_dir = Path(proxy.path)
+    proxy_name = proxy.name
     warnings: list[str] = []
     moved: list[dict] = []
     links: dict[str, str] = {}
@@ -189,6 +226,7 @@ async def set_proxy_links(
         used_ports.add(port)
         return port
 
+    names: list[str] = []
     for backend_id in ids:
         backend = session.get(Server, backend_id)
         if backend is None or is_proxy_type(backend.type):
@@ -197,6 +235,7 @@ async def set_proxy_links(
             raise HTTPException(
                 status.HTTP_409_CONFLICT, f"{backend.name} is not installed yet"
             )
+        moved_note = ""
         backend_port = effective_port(backend)
         if backend_port == proxy_port:
             if manager.is_running(backend.id):
@@ -206,7 +245,10 @@ async def set_proxy_links(
                     "proxy needs. Stop it first so it can be moved to an internal port.",
                 )
             new_port = next_free_port()
+            moved_note = f" (port moved {backend_port} → {new_port})"
             await props.edit_properties(Path(backend.path), {"server-port": str(new_port)})
+            # Each entry of ``changed`` is set once the write it names returned.
+            changed[backend.id] = f"Port moved {backend_port} → {new_port} for proxy {proxy_name}"
             backend.port = new_port
             session.add(backend)
             session.commit()
@@ -226,7 +268,10 @@ async def set_proxy_links(
         address = f"127.0.0.1:{backend_port}"
         links[name] = address
         try_order.append(name)
+        names.append(backend.name)
         if address not in previously_linked:
+            await props.edit_properties(Path(backend.path), {"online-mode": "false"})
+            changed[backend.id] = f"Linked to proxy {proxy_name}{moved_note}"
             await _prepare_backend(session, backend, secret, warnings)
 
     # Revert online-mode on backends that were linked and no longer are.
@@ -239,10 +284,13 @@ async def set_proxy_links(
             and address not in links.values()
         ):
             await props.edit_properties(Path(s.path), {"online-mode": "true"})
+            changed[s.id] = f"Unlinked from proxy {proxy_name}"
 
     try:
         velocity.write_links(proxy_dir, links, try_order)
     except VelocityConfigError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    if links != links_before or try_order != try_before:
+        changed[proxy.id] = f"Proxy links: {', '.join(names) if names else 'none'}"
 
     return {**_payload(session, proxy), "warnings": warnings, "moved": moved}

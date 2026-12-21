@@ -39,6 +39,19 @@ def engine_fixture():
     engine.dispose()
 
 
+@pytest.fixture(name="timeline")
+def timeline_fixture(engine, monkeypatch):
+    """Point the event writers (``lectern.events``, which use their own module
+    engine) at the test's in-memory engine, with no burst or insert state left
+    over from another test. Returns the engine, to read the rows back."""
+    from lectern import events
+
+    monkeypatch.setattr(events, "engine", engine)
+    monkeypatch.setattr(events, "_bursts", {})
+    monkeypatch.setattr(events, "_inserts", {})
+    return engine
+
+
 @pytest.fixture(name="client")
 def client_fixture(engine):
     def override_get_session():

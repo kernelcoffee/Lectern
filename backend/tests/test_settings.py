@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from sqlmodel import Session
 
 from lectern.models import Server
@@ -100,4 +101,105 @@ def test_restore_reserve_default_from_env(client, monkeypatch):
         assert items["restore_disk_reserve_mb"]["category"] == "Backups"
     finally:
         monkeypatch.delenv("LECTERN_RESTORE_DISK_RESERVE_MB")
+        config.get_settings.cache_clear()
+
+
+# --- Timeline settings -----------------------------------------------------------
+
+_DAYS = [f"timeline_{c}_days" for c in
+         ("lifecycle", "backups", "schedules", "players", "changes", "console")]
+_SWITCHES = [f"timeline_record_{c}" for c in ("players", "changes", "console", "schedules")]
+
+
+def test_timeline_settings_listed_in_order_with_types(client):
+    items = client.get("/api/settings").json()
+    timeline = [i for i in items if i["category"] == "Timeline"]
+    assert [i["key"] for i in timeline] == _DAYS + _SWITCHES
+    for item in timeline[:6]:
+        assert (item["type"], item["unit"], item["min"], item["max"], item["value"]) == (
+            "int", "days", 1, 365, 30
+        )
+        assert "within the hour" in item["help"]
+    for item in timeline[6:]:
+        assert (item["type"], item["unit"], item["min"], item["max"], item["value"]) == (
+            "bool", "", 0, 1, 1
+        )
+    assert "always recorded" in timeline[-1]["help"]
+    # The six older tunables are whole numbers.
+    others = [i for i in items if i["category"] != "Timeline"]
+    assert len(others) == 6 and {i["type"] for i in others} == {"int"}
+
+
+def test_switch_and_days_round_trip(client):
+    resp = client.patch(
+        "/api/settings", json={"timeline_record_console": 0, "timeline_players_days": 7}
+    )
+    assert resp.status_code == 200
+    items = _by_key(client.get("/api/settings").json())
+    assert items["timeline_record_console"]["value"] == 0
+    assert items["timeline_players_days"]["value"] == 7
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "detail"),
+    [
+        ("timeline_record_players", 2, "must be 0 (off) or 1 (on)"),
+        ("timeline_record_players", -1, "must be 0 (off) or 1 (on)"),
+        ("timeline_changes_days", 0, "between 1 and 365"),
+        ("timeline_changes_days", 366, "between 1 and 365"),
+    ],
+)
+def test_timeline_values_out_of_range_422(client, key, value, detail):
+    resp = client.patch("/api/settings", json={key: value})
+    assert resp.status_code == 422
+    assert detail in resp.json()["detail"]
+    assert str(value) not in resp.json()["detail"].replace("365", "")
+    assert _by_key(client.get("/api/settings").json())[key]["value"] in (1, 30)
+
+
+@pytest.mark.parametrize("value", [1.5, "on", True, False, "0", "1", 0.0, 1.0])
+def test_non_integer_switch_value_422(client, value):
+    resp = client.patch("/api/settings", json={"timeline_record_players": value})
+    assert resp.status_code == 422
+    # FastAPI's validation body (a list of errors), not a set_values message.
+    assert isinstance(resp.json()["detail"], list)
+    assert _by_key(client.get("/api/settings").json())["timeline_record_players"]["value"] == 1
+
+
+@pytest.mark.parametrize("value", [True, "20", 20.0])
+def test_non_integer_days_value_422_writes_nothing(client, value):
+    resp = client.patch(
+        "/api/settings", json={"timeline_players_days": 7, "timeline_console_days": value}
+    )
+    assert resp.status_code == 422
+    items = _by_key(client.get("/api/settings").json())
+    assert items["timeline_players_days"]["value"] == 30
+    assert items["timeline_console_days"]["value"] == 30
+
+
+def test_one_invalid_value_writes_nothing(client):
+    resp = client.patch(
+        "/api/settings", json={"timeline_record_players": 0, "timeline_record_console": 5}
+    )
+    assert resp.status_code == 422
+    items = _by_key(client.get("/api/settings").json())
+    assert items["timeline_record_players"]["value"] == 1
+    assert items["timeline_record_console"]["value"] == 1
+
+
+def test_timeline_default_from_env_then_stored_value_wins(client, monkeypatch):
+    from lectern import config
+
+    monkeypatch.setenv("LECTERN_TIMELINE_PLAYERS_DAYS", "7")
+    monkeypatch.setenv("LECTERN_TIMELINE_RECORD_CONSOLE", "false")
+    config.get_settings.cache_clear()
+    try:
+        items = _by_key(client.get("/api/settings").json())
+        assert items["timeline_players_days"]["value"] == 7
+        assert items["timeline_record_console"]["value"] == 0
+        client.patch("/api/settings", json={"timeline_players_days": 12})
+        assert _by_key(client.get("/api/settings").json())["timeline_players_days"]["value"] == 12
+    finally:
+        monkeypatch.delenv("LECTERN_TIMELINE_PLAYERS_DAYS")
+        monkeypatch.delenv("LECTERN_TIMELINE_RECORD_CONSOLE")
         config.get_settings.cache_clear()

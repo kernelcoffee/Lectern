@@ -268,3 +268,72 @@ def test_protocol_names_must_match_the_console_pattern():
     assert r.online() == []
     r.joined("bot.farm-1")
     assert [p.name for p in r.online()] == ["bot.farm-1"]
+
+
+# --- on_change: one report per membership transition -----------------------
+
+
+def _watched() -> tuple[Roster, list[tuple[str, str, bool]]]:
+    seen: list[tuple[str, str, bool]] = []
+    r = Roster(on_change=lambda change, p: seen.append((change, p.name, p.bot)))
+    return r, seen
+
+
+def test_on_change_once_per_join_from_both_sources():
+    r, seen = _watched()
+    _join_real(r)
+    r.joined("Notch", NOTCH_DASHED)  # the protocol reports the same arrival
+    r.feed(PREFIX + "System chat: Notch joined the game")  # 26.3's second line
+    assert seen == [("joined", "Notch", False)]
+
+
+def test_on_change_once_per_departure_reported_three_times():
+    r, seen = _watched()
+    _join_real(r)
+    r.feed(PREFIX + "Notch lost connection: Disconnected")
+    r.feed(PREFIX + "Notch left the game")
+    r.left("Notch")
+    assert seen == [("joined", "Notch", False), ("left", "Notch", False)]
+
+
+def test_on_change_silent_for_a_failed_login():
+    r, seen = _watched()
+    r.feed(PREFIX + "Ghost lost connection: Failed to verify username!")
+    assert seen == []
+
+
+def test_on_change_reports_sync_drops_but_not_known_names():
+    r, seen = _watched()
+    _join_real(r)
+    _join_bot(r)
+    seen.clear()
+    r.sync([{"id": NOTCH_DASHED, "name": "Notch"}])
+    assert seen == [("left", "bot_farm", True)]
+
+
+def test_on_change_bot_flags_on_join_and_leave():
+    r, seen = _watched()
+    _join_bot(r)
+    r.feed(PREFIX + "bot_farm left the game")
+    assert seen == [("joined", "bot_farm", True), ("left", "bot_farm", True)]
+
+
+def test_on_change_ignores_chat_that_looks_like_a_join():
+    r, seen = _watched()
+    r.feed(PREFIX + "<Steve> Herobrine joined the game")
+    r.feed(PREFIX + "[Server] Herobrine joined the game")
+    r.feed(PREFIX + "System chat: [Server] Herobrine joined the game")
+    r.joined("@a")
+    assert seen == []
+
+
+def test_roster_state_survives_a_raising_callback():
+    import pytest
+
+    def boom(change, player):
+        raise RuntimeError("callback failed")
+
+    r = Roster(on_change=boom)
+    with pytest.raises(RuntimeError):
+        r.joined("Steve")
+    assert [p.name for p in r.online()] == ["Steve"]

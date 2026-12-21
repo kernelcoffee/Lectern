@@ -39,6 +39,7 @@ from typing import Any
 
 from sqlmodel import Session
 
+from ..events import WriteProbe
 from ..models import Server
 from ..providers.base import download_file
 from ..servers.types import get_server_type
@@ -173,8 +174,10 @@ async def import_mrpack(
     data: bytes,
     *,
     include_client_only: bool = False,
+    probe: WriteProbe | None = None,
 ) -> dict[str, Any]:
-    """Import a pack onto an existing server. Returns a summary dict."""
+    """Import a pack onto an existing server. Returns a summary dict.
+    ``probe.wrote`` is set just before the first file is removed or written."""
     index = parse_index(data)
     pack_name = index.get("name") or "modpack"
     pack_version = str(index.get("versionId") or "")
@@ -211,6 +214,8 @@ async def import_mrpack(
         # Reconcile: delete files the new pack version no longer ships, keep
         # ids stable for files that persist (matched by pack-relative path).
         old_by_path = {i.get("mrpack_path"): i for i in old_pack_items}
+        if probe is not None:
+            probe.wrote = True
         for item in new_items:
             old = old_by_path.pop(item["mrpack_path"], None)
             if old is not None:

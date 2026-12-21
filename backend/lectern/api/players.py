@@ -16,6 +16,12 @@ console ``ban`` only the reason, the file edit stores both.
 The online roster comes from the Server Management Protocol when the process
 has a connected client (1.21.9+) and from console parsing otherwise; kicks
 follow the same order (see ``kick_player``).
+
+A list change records one ``playerlist_changed`` on the timeline when the list
+file differs afterwards, whichever channel carried it; a kick the server
+accepted records ``player_kicked``. The same commands typed in Lectern's
+console or sent by a command schedule are Changes too
+(``servers/typed_commands.py``).
 """
 
 from __future__ import annotations
@@ -29,6 +35,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import Response
 from sqlmodel import Session, select
 
+from .. import events
 from ..db import get_session
 from ..models import (
     KickRequest,
@@ -47,6 +54,7 @@ from ..servers import msmp, playerlists
 from ..servers import properties as props
 from ..servers.manager import ManagerError, manager
 from ..servers.process import ServerProcess
+from ..servers.typed_commands import LIST_WORDS
 
 log = logging.getLogger(__name__)
 
@@ -326,6 +334,16 @@ async def _apply_live(
     return False
 
 
+def _record_list_change(
+    server_id: str, kind: str, before: list[dict], lists: PlayerListsRead, message: str
+) -> None:
+    """Record the change when the list file differs from before the request
+    (adding a member already there, or removing one who is not, is none)."""
+    after = [entry.model_dump() for entry in getattr(lists, kind)]
+    if after != before:
+        events.record(server_id, "playerlist_changed", message, touches_files=True)
+
+
 def _lists(server_dir: Path) -> PlayerListsRead:
     return PlayerListsRead(
         **{
@@ -400,6 +418,10 @@ async def add_to_list(
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "Add the player to the registry first"
         )
+    before = playerlists.read_list(server_dir, kind)
+    message = LIST_WORDS[kind][0].format(name=player.name)
+    if reason is not None:
+        message += f": {reason}"
     # The level ``op`` grants by this file; the protocol asks the server.
     op_level = _file_op_level(server_dir) if kind == "ops" else props.DEFAULT_OP_LEVEL
     applied = False
@@ -419,7 +441,9 @@ async def add_to_list(
             server_dir, kind, player.uuid, player.name, reason=reason, expires=expires,
             level=op_level,
         )
-    return _lists(server_dir)
+    lists = _lists(server_dir)
+    _record_list_change(server_id, kind, before, lists, message)
+    return lists
 
 
 @router.delete(
@@ -436,12 +460,10 @@ async def remove_from_list(
     if kind not in playerlists.FILES:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown list: {kind}")
     target = mojang.undash_uuid(uuid)
+    before = playerlists.read_list(server_dir, kind)
     # The command needs the name the server knows this UUID by — take it from
     # the file entry, not the registry (it survives registry deletions/renames).
-    entry = next(
-        (e for e in playerlists.read_list(server_dir, kind) if e["uuid"] == target),
-        None,
-    )
+    entry = next((e for e in before if e["uuid"] == target), None)
     applied = False
     if entry is not None and entry["name"] and _live(server):
         session.close()  # the live paths wait on the server
@@ -454,7 +476,12 @@ async def remove_from_list(
             )
     if not applied:
         playerlists.remove(server_dir, kind, uuid)
-    return _lists(server_dir)
+    lists = _lists(server_dir)
+    name = (entry["name"] if entry is not None else "") or target
+    _record_list_change(
+        server_id, kind, before, lists, LIST_WORDS[kind][1].format(name=name)
+    )
+    return lists
 
 
 # --- online roster ----------------------------------------------------------
@@ -529,15 +556,19 @@ async def kick_player(
     reason = _sanitize_reason(payload.reason) if payload else None
     if player.bot:
         command: str | None = f"player {name} kill"
+        kicked = f"Kicked {name} (bot)"
     elif reason:
         command = f"kick {name} {reason}"
+        kicked = f"Kicked {name}: {reason}"  # the reason as sent
     else:
         command = None if await _kick_msmp(proc, name) else f"kick {name}"
+        kicked = f"Kicked {name}"
     if command is not None:
         try:
             await manager.send(server_id, command)
         except ManagerError as exc:
             raise HTTPException(exc.status_code, str(exc)) from exc
+    events.record(server_id, "player_kicked", kicked, touches_files=False)
     # The roster updates when the server logs the departure; wait briefly so
     # the response already reflects the kick.
     for _ in range(max(1, int(_LIVE_APPLY_TIMEOUT / _LIVE_POLL))):

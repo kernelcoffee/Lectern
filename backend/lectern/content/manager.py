@@ -26,16 +26,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from sqlmodel import Session, select
 
+from ..events import WriteProbe
 from ..models import ContentItem
 from ..providers import modrinth
 from ..providers.base import ChecksumMismatch, download_file
 from ..servers import properties as props
+
+log = logging.getLogger(__name__)
 
 MANIFEST_PATH = ".lectern/manifest.json"
 
@@ -372,12 +377,14 @@ async def install(
     channel: str = "release",
     include_optional_deps: bool = False,
     kind: str | None = None,
+    probe: WriteProbe | None = None,
 ) -> list[ContentItem]:
     """Install a project (+ dependency closure) and return the affected rows.
 
     Re-installing an already-present project replaces its file/version in
     place (row id and enabled state survive). ``kind`` forces the content
-    kind ("datapack" installs a project's datapack build).
+    kind ("datapack" installs a project's datapack build). ``probe.wrote`` is
+    set just before the first file is removed or downloaded.
     """
     source = get_source(source_key)
     async with _lock(server_id):
@@ -429,10 +436,14 @@ async def install(
                 new_item["id"] = old_item["id"]
                 new_item["enabled"] = old_item.get("enabled", True)
                 new_item["channel"] = channel if project is resolved[0][0] else old_item.get("channel", channel)
+                if probe is not None:
+                    probe.wrote = True
                 _delete_item_file(server_dir, old_item)
                 items[items.index(old_item)] = new_item
             else:
                 items.append(new_item)
+            if probe is not None:
+                probe.wrote = True
             await download_file(
                 file["url"], item_file(server_dir, new_item),
                 expected_hash=new_item["sha512"],
@@ -525,27 +536,64 @@ async def check_updates(server_dir: Path, *, mc_version: str) -> list[dict]:
     return results
 
 
+@dataclass
+class UpdateRun:
+    """Outcome of ``apply_updates_all``: one human summary per item tried
+    ("Sodium 0.9.0 → 0.9.1", or the failure), how many updates applied, how
+    many items failed (before or after writing), and how many of those failed
+    after already removing the item's old file."""
+
+    summaries: list[str]
+    applied: int
+    failed_partway: int = 0
+    failed: int = 0
+
+
+def _count_failed(session: Session, run: UpdateRun, probe: WriteProbe, summary: str) -> None:
+    """Note one failed item. The session is rolled back first: a failed
+    commit of that item's rows must not leave the batch's shared session
+    unusable for the next items."""
+    session.rollback()
+    run.summaries.append(summary)
+    run.failed += 1
+    if probe.wrote:
+        run.failed_partway += 1
+
+
 async def apply_updates_all(
     session: Session, server_id: str, server_dir: Path, *, mc_version: str
-) -> list[str]:
+) -> UpdateRun:
     """Apply every qualifying update (per-item channel rules; Modrinth items
-    only, like the manual flow). Returns human summaries ("Sodium 0.9.0 →
-    0.9.1") for the console/event trail. One item failing is reported in the
-    summary and never stops the batch — used by the update_mods schedule
-    action."""
-    applied: list[str] = []
+    only, like the manual flow). One item failing is reported in the
+    summaries and never stops the batch — used by the update_mods schedule
+    action. That holds for any failure of an item, a network error or a
+    malformed provider answer included: the item may already have lost its
+    old file, and a run that escaped here would leave the files it changed
+    out of the returned ``UpdateRun`` (and so out of the timeline's Changes)."""
+    run = UpdateRun(summaries=[], applied=0)
     for entry in await check_updates(server_dir, mc_version=mc_version):
         item = entry["item"]
         before = item.get("version_number") or item.get("version_id")
+        probe = WriteProbe()
         try:
             row = await apply_update(
-                session, server_id, server_dir, item["id"], mc_version=mc_version
+                session, server_id, server_dir, item["id"], mc_version=mc_version,
+                probe=probe,
             )
         except (ContentError, ChecksumMismatch) as exc:
-            applied.append(f"{item['name']}: update failed ({exc})")
+            _count_failed(session, run, probe, f"{item['name']}: update failed ({exc})")
             continue
-        applied.append(f"{item['name']} {before} → {row.version_number}")
-    return applied
+        except Exception as exc:
+            # Class name only: an httpx or OS error text carries URLs and
+            # host paths, and the summary is shown on the timeline.
+            log.warning("update of %s on %s failed", item["id"], server_id, exc_info=True)
+            _count_failed(
+                session, run, probe, f"{item['name']}: update failed ({type(exc).__name__})"
+            )
+            continue
+        run.summaries.append(f"{item['name']} {before} → {row.version_number}")
+        run.applied += 1
+    return run
 
 
 async def apply_update(
@@ -556,12 +604,14 @@ async def apply_update(
     *,
     mc_version: str,
     version_id: str | None = None,
+    probe: WriteProbe | None = None,
 ) -> ContentItem:
     """Swap an installed item's file for the newest qualifying version
     (checked under the loader the item was installed with) — or, with
     ``version_id``, for that exact build among the ones compatible with the
     server, newer or older (rollback). Choosing a build **pins** the item so
-    update checks skip it; a plain update unpins."""
+    update checks skip it; a plain update unpins. ``probe.wrote`` is set just
+    before the old file is removed."""
     async with _lock(server_id):
         items = read_manifest(server_dir)
         item = _find(items, item_id)
@@ -595,6 +645,8 @@ async def apply_update(
             file = modrinth.primary_file(target)
             if file is None:
                 raise ContentError("New version has no files")
+            if probe is not None:
+                probe.wrote = True
             _delete_item_file(server_dir, item)
             item.update(
                 version_id=target["id"],

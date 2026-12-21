@@ -20,6 +20,7 @@ from pathlib import Path
 
 from sqlmodel import Session
 
+from .. import events
 from ..config import get_settings
 from ..db import engine
 from ..models import Server, ServerStatus
@@ -116,6 +117,11 @@ def set_eula(server_dir: Path, accepted: bool) -> None:
 # --- provisioning (shared by create + version change) ----------------------
 
 
+# The provision step that writes in the server directory first (the jar
+# download); everything before it only resolves versions and fetches Java.
+STEP_DOWNLOADING_JAR = "downloading-jar"
+
+
 async def provision(
     server: Server,
     *,
@@ -160,7 +166,7 @@ async def provision(
     java_exe = await adoptium.ensure_java(java_major, settings.java_dir)
     java_path = str(Path(java_exe).resolve())
 
-    step("downloading-jar", f"Downloading {spec.jar_name}…")
+    step(STEP_DOWNLOADING_JAR, f"Downloading {spec.jar_name}…")
     expected, algo = (
         (spec.sha256, "sha256") if spec.sha256 else (spec.sha1, "sha1")
     )
@@ -311,7 +317,10 @@ async def _run(session: Session, server: Server) -> None:
         _discard_install(server.id)
         return
 
+    server_id, created = server.id, f"Created ({server.type}, {server.mc_version})"
     # set_status's commit also persists path/java_path set by provision.
     if not set_status(session, server, ServerStatus.stopped.value):
         session.add(server)
         session.commit()
+    # The first line of the new server's timeline: where it came from.
+    events.record(server_id, "server_created", created, touches_files=True)

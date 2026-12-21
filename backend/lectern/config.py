@@ -73,6 +73,20 @@ class Settings(BaseSettings):
     # Override with LECTERN_RESTORE_DISK_RESERVE_MB.
     restore_disk_reserve_mb: int = 1024  # 1 GiB
 
+    # Event timeline (docs/explanation/timeline.md): days each category is
+    # kept (the sweep clamps them to 1..365), and whether the categories that
+    # can be switched off are recorded. LECTERN_TIMELINE_* override them.
+    timeline_lifecycle_days: int = 30
+    timeline_backups_days: int = 30
+    timeline_schedules_days: int = 30
+    timeline_players_days: int = 30
+    timeline_changes_days: int = 30
+    timeline_console_days: int = 30
+    timeline_record_players: bool = True
+    timeline_record_changes: bool = True
+    timeline_record_console: bool = True
+    timeline_record_schedules: bool = True
+
     # These are the app-level tunables editable at runtime from the Settings UI
     # (stored in the ``Setting`` table, layered over the env defaults above).
     # Deployment settings (data dir, host, port) stay env-only.

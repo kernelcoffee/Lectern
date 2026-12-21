@@ -9,6 +9,10 @@ into the backups dir itself, so adopting it is an atomic rename.
 Create runs inline (zipping is threaded off the event loop; worlds at LAN
 scale take seconds). Restore requires a stopped server and is atomic-ish:
 the old directory comes back if extraction fails (see backups.py).
+
+Deleting a backup records ``backup_deleted`` on the timeline (a change made
+in Lectern; the server's files are untouched). Automatic pruning to
+``backup_max`` records nothing.
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import FileResponse
 from sqlmodel import Session
 
-from .. import app_settings
+from .. import app_settings, events
 from ..backups import (
     BackupError,
     backup_path,
@@ -124,4 +128,7 @@ def delete(
     server_id: str, backup_id: str, session: Session = Depends(get_session)
 ) -> None:
     _get_server(server_id, session)
-    delete_backup(session, _get_backup(server_id, backup_id, session))
+    backup = _get_backup(server_id, backup_id, session)
+    filename = backup.filename
+    delete_backup(session, backup)
+    events.record(server_id, "backup_deleted", filename, touches_files=False)

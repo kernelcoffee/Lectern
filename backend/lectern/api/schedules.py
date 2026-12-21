@@ -4,6 +4,9 @@ Every write validates the cron expression (422 with the parser's message) and
 the command-action invariant (a ``command`` schedule needs a command), then
 mutates the row and re-syncs the scheduler job. ``next_run`` in responses is
 computed from the trigger, so it's accurate even before the scheduler ticks.
+
+Creating, editing (when a field really changes) and deleting a schedule each
+record one ``schedule_changed`` on its server's timeline, naming fields only.
 """
 
 from __future__ import annotations
@@ -11,6 +14,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlmodel import Session, select
 
+from .. import events
 from ..db import get_session
 from ..models import (
     Schedule,
@@ -53,6 +57,10 @@ def _validate(action: str, cron: str, command: str | None) -> None:
         )
 
 
+def _label(schedule: Schedule) -> str:
+    return f"{schedule.action} ({schedule.cron})"
+
+
 def _read(schedule: Schedule) -> ScheduleRead:
     return ScheduleRead(
         **schedule.model_dump(), next_run=next_run_time(schedule)
@@ -88,6 +96,10 @@ def create(
     session.commit()
     session.refresh(schedule)
     scheduler_service.sync(schedule)
+    events.record(
+        server_id, "schedule_changed", f"Schedule created: {_label(schedule)}",
+        touches_files=False,
+    )
     return _read(schedule)
 
 
@@ -104,12 +116,20 @@ def update(
         updates["action"] = updates["action"].value
     merged = {**schedule.model_dump(), **updates}
     _validate(merged["action"], merged["cron"], merged["command"])
+    changed = [key for key, value in updates.items() if getattr(schedule, key) != value]
     for key, value in updates.items():
         setattr(schedule, key, value)
     session.add(schedule)
     session.commit()
     session.refresh(schedule)
     scheduler_service.sync(schedule)
+    if changed:
+        events.record(
+            server_id,
+            "schedule_changed",
+            f"Schedule changed: {_label(schedule)}: {', '.join(changed)}",
+            touches_files=False,
+        )
     return _read(schedule)
 
 
@@ -118,6 +138,10 @@ def delete(
     server_id: str, schedule_id: str, session: Session = Depends(get_session)
 ) -> None:
     schedule = _get_schedule(server_id, schedule_id, session)
+    label = _label(schedule)
     scheduler_service.remove(schedule.id)
     session.delete(schedule)
     session.commit()
+    events.record(
+        server_id, "schedule_changed", f"Schedule deleted: {label}", touches_files=False
+    )

@@ -43,7 +43,7 @@ from .msmp import (
     MsmpClient,
     MsmpError,
 )
-from .roster import Roster
+from .roster import OnlinePlayer, Roster, RosterChange
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +65,8 @@ _PUMP_SETTLE = 5
 # (server_id, status, detail) — detail is a human-readable reason, only
 # non-empty for "crashed" (exit code / signal explanation).
 StateCallback = Callable[[str, str, str], Awaitable[None]]
+# (server_id, change, player) — a roster membership transition.
+PlayerCallback = Callable[[str, RosterChange, OnlinePlayer], None]
 
 
 class StopOutcome(StrEnum):
@@ -154,6 +156,7 @@ class ServerProcess:
         on_state: StateCallback,
         ready_marker: str = _DONE_MARKER,
         msmp: MsmpClient | None = None,
+        on_player: PlayerCallback | None = None,
     ) -> None:
         self.server_id = server_id
         self.ready_marker = ready_marker
@@ -170,7 +173,10 @@ class ServerProcess:
         self._spawn_settled = asyncio.Event()
         self._stopping = False
         self.started_at: float | None = None  # wall-clock, for uptime display
-        self.roster = Roster()  # online players: MSMP first, console fallback
+        self.on_player = on_player
+        # Online players: MSMP first, console fallback. Transitions go to
+        # ``on_player`` when one was given (``_roster_changed``).
+        self.roster = Roster(on_change=self._roster_changed)
         self.msmp = msmp
         self._running_reported = False
         # Roster notifications that arrive while the connect-time snapshot is
@@ -313,6 +319,16 @@ class ServerProcess:
             self.roster.joined(player["name"], uuid if isinstance(uuid, str) else None)
         else:
             self.roster.left(player["name"])
+
+    def _roster_changed(self, change: RosterChange, player: OnlinePlayer) -> None:
+        """Pass a roster transition on. Its failure is logged and never
+        reaches the stdout pump or a protocol callback."""
+        if self.on_player is None:
+            return
+        try:
+            self.on_player(self.server_id, change, player)
+        except Exception:
+            log.exception("player %s callback failed for server %s", change, self.server_id)
 
     async def send(self, command: str) -> None:
         if self._proc is not None and self._proc.stdin is not None and self.running:

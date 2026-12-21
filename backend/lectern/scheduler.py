@@ -10,7 +10,11 @@ their first firing.
 Firing dispatches through the process ``manager`` (start/stop/restart/send)
 or ``create_backup`` (trigger="scheduled"). Failures never raise out of the
 job — they are published to the server's console hub, so the console shows
-*why* a scheduled action didn't happen next to the server's own log lines.
+*why* a scheduled action didn't happen next to the server's own log lines,
+and recorded as ``schedule_failed`` (a mod update in which any item failed
+included); every successful run records one ``schedule_ran`` saying what ran.
+A command schedule's whitelist, op, deop, ban, pardon and kick lines are also
+Changes, as when typed in the console (``servers/typed_commands.py``).
 
 ``next_run`` is computed from the cron trigger directly (not from live job
 state) so it works the same under tests, before ``start()``, and for disabled
@@ -27,8 +31,10 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from sqlmodel import Session, select
 
+from . import events
 from .db import engine
 from .models import Schedule, ScheduleAction
+from .servers import typed_commands
 
 log = logging.getLogger(__name__)
 
@@ -50,11 +56,19 @@ def next_run_time(schedule: Schedule) -> datetime | None:
     return trigger.get_next_fire_time(None, datetime.now(trigger.timezone))
 
 
+class ModUpdateFailed(Exception):
+    """An update_mods run in which at least one item failed; the message is
+    the run's summary (the items applied and the failures)."""
+
+
 class SchedulerService:
     """Owns the AsyncIOScheduler and keeps its jobs mirroring Schedule rows."""
 
     def __init__(self) -> None:
         self._scheduler = AsyncIOScheduler()
+        # Watches of the list files a command schedule touched, each ending
+        # within typed_commands.APPLY_TIMEOUT.
+        self._watchers = typed_commands.ListWatchers()
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -68,6 +82,7 @@ class SchedulerService:
     def shutdown(self) -> None:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=False)
+        self._watchers.cancel()
 
     # --- row ↔ job sync ------------------------------------------------------
 
@@ -99,26 +114,30 @@ class SchedulerService:
 
     async def _fire(self, schedule_id: str) -> None:
         """Execute one schedule. Never raises: failures land in the console
-        hub. ``one_time`` rows are removed after firing, success or not —
-        the moment has passed."""
+        hub and the timeline (``schedule_failed``, recorded whatever the
+        Schedules switch says); a successful run records ``schedule_ran``
+        saying what ran. ``one_time`` rows are removed after firing, success
+        or not — the moment has passed (not a ``schedule_changed``)."""
         with Session(engine) as session:
             schedule = session.get(Schedule, schedule_id)
             if schedule is None or not schedule.enabled:
                 self.remove(schedule_id)  # stale job for a deleted/disabled row
                 return
             server_id = schedule.server_id
+            action = schedule.action
             try:
-                await self._dispatch(session, schedule)
+                what = await self._dispatch(session, schedule)
             except Exception as exc:  # noqa: BLE001 — surfaced, not swallowed
-                from . import events
                 from .servers.manager import manager
 
-                log.warning("schedule %s (%s) failed: %s", schedule_id, schedule.action, exc)
-                events.record(server_id, "schedule_failed", f"{schedule.action}: {exc}")
+                log.warning("schedule %s (%s) failed: %s", schedule_id, action, exc)
+                events.record(server_id, "schedule_failed", f"{action}: {exc}")
                 manager.hub.publish(
                     server_id,
-                    f"[lectern] scheduled {schedule.action} failed: {exc}",
+                    f"[lectern] scheduled {action} failed: {exc}",
                 )
+            else:
+                events.record(server_id, "schedule_ran", what)
             if schedule.one_time:
                 self.remove(schedule_id)
                 # Re-fetch: _dispatch may have expired the session's map.
@@ -127,7 +146,8 @@ class SchedulerService:
                     session.delete(row)
                     session.commit()
 
-    async def _dispatch(self, session: Session, schedule: Schedule) -> None:
+    async def _dispatch(self, session: Session, schedule: Schedule) -> str:
+        """Run the schedule's action; returns what ran, for ``schedule_ran``."""
         from .servers.manager import manager
 
         action = schedule.action
@@ -137,11 +157,14 @@ class SchedulerService:
             # crash-restart attempts, same as a user-initiated start.
             manager.reset_crash_count(server_id)
             await manager.start(server_id)
-        elif action == ScheduleAction.stop.value:
+            return "Start"
+        if action == ScheduleAction.stop.value:
             await manager.stop(server_id)
-        elif action == ScheduleAction.restart.value:
+            return "Stop"
+        if action == ScheduleAction.restart.value:
             await manager.restart(server_id)
-        elif action == ScheduleAction.backup.value:
+            return "Restart"
+        if action == ScheduleAction.backup.value:
             from .backups import create_backup
             from .models import Server
 
@@ -149,28 +172,55 @@ class SchedulerService:
             if server is None:
                 raise ValueError("Server not found")
             await create_backup(session, server, trigger="scheduled")
-        elif action == ScheduleAction.update_mods.value:
-            from . import events
+            return "Backup"
+        if action == ScheduleAction.update_mods.value:
             from .content.manager import apply_updates_all
             from .models import Server
 
             server = session.get(Server, server_id)
             if server is None or not server.path:
                 raise ValueError("Server not found or not installed")
-            applied = await apply_updates_all(
+            run = await apply_updates_all(
                 session, server_id, Path(server.path), mc_version=server.mc_version
             )
-            summary = "; ".join(applied) if applied else "everything up to date"
-            events.record(server_id, "mods_updated", summary)
+            summary = "; ".join(run.summaries) if run.summaries else "everything up to date"
+            # A change only when files moved: an update applied, or one that
+            # failed after removing the old file.
+            if run.applied or run.failed_partway:
+                events.record(server_id, "mods_updated", summary, touches_files=True)
+            if run.failed:
+                # A failure keeps its own kind: ``schedule_failed`` is always
+                # recorded and on the Dashboard, whatever the switches say.
+                raise ModUpdateFailed(summary)
             manager.hub.publish(
                 server_id, f"[lectern] scheduled mod update: {summary}"
             )
-        elif action == ScheduleAction.command.value:
-            if not (schedule.command or "").strip():
+            return f"Mod update: {summary}"
+        if action == ScheduleAction.command.value:
+            command = schedule.command or ""
+            if not command.strip():
                 raise ValueError("Schedule has no command to send")
-            await manager.send(server_id, schedule.command)
-        else:
-            raise ValueError(f"Unknown schedule action: {action}")
+            from .models import Server
+            from .servers.types import is_proxy_type
+
+            server = session.get(Server, server_id)
+            # Lines are Changes only on an installed game server, as in the console.
+            server_dir = (
+                Path(server.path)
+                if server is not None and server.path and not is_proxy_type(server.type)
+                else None
+            )
+            typed = typed_commands.inspect(server_id, server_dir, command)
+            await manager.send(server_id, command)
+            # The whole command stays in schedule_ran; its list and kick lines
+            # are Changes as well (user decision 4, whichever channel). The
+            # list watch runs in a tracked task so the run and its session do
+            # not wait for the server's rewrite.
+            typed_commands.record_kicks(server_id, typed)
+            if server_dir is not None:
+                self._watchers.watch(server_id, server_dir, typed, console_fallback=False)
+            return f"Command: {command}"
+        raise ValueError(f"Unknown schedule action: {action}")
 
 
 # Singleton — mirrors the `manager` pattern; wired into the app lifespan.
