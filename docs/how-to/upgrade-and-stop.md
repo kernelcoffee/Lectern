@@ -20,6 +20,9 @@ LECTERN_TAG=1.2.3 docker compose up -d          # pin a version
 LECTERN_TAG=master docker compose up -d         # ride the main branch
 ```
 
+The first start on a version with the [event timeline](../explanation/timeline.md) deletes events older
+than 30 days (the default for each category; change it under **Timeline** on the Settings page).
+
 Upgrading an install that still ran as root hands the data folder to uid 1000 on the first start. On a
 large folder this can take a while; the log shows `handing the data folder ... over`, then
 `... now belongs to user lectern`.

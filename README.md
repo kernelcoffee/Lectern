@@ -44,8 +44,9 @@ needs (including the right Java) and runs it for you.
   old ones are cleaned up automatically.
 - **Scheduling** — nightly restarts, daily backups, timed commands — set up in plain
   words, no cron knowledge needed.
-- **Event timeline** — what happened while you were away: crashes, restarts and backup
-  results, so a 3 a.m. incident is still visible in the morning.
+- **Event timeline** — what happened while you were away: crashes, restarts, backup results,
+  player joins and leaves, changes made in Lectern and console commands, in a Timeline tab per
+  server you can filter, so a 3 a.m. incident is still visible in the morning.
 - **File manager** — browse, edit, upload and unzip server files right in the browser.
 - **Settings** — app-level limits and defaults, editable from the UI.
 

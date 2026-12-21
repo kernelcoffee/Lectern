@@ -3,7 +3,7 @@
 The JSON endpoints the web UI uses, all under `/api` unless noted. A running Lectern also serves the
 complete, generated description at `/docs` (OpenAPI).
 
-**This page is partial.** It does not cover yet: the global player registry (`/players`), events,
+**This page is partial.** It does not cover yet: the global player registry (`/players`),
 proxy linking, server cloning, name and port suggestion, install progress, server settings
 (`PATCH /servers/{id}`), world import, stats history, server size, content categories, content
 upload, offering a resource pack in game, and the file manager beyond its upload.
@@ -97,10 +97,37 @@ upload, offering a resource pack in game, and the file manager beyond its upload
   `path`, a missing `file` part or a malformed body, 409 for an uninstalled server, 413 over the
   `max_file_upload_mb` tunable
 
+## Events
+How the [event timeline](../explanation/timeline.md) is read. Rows are ordered by `id`, newest first.
+
+- `GET /servers/{id}/events?limit=&before_id=&category=` → `ServerEventRead[]`
+
+  | Parameter | Meaning |
+  |---|---|
+  | `limit` | default 50, silently clamped to 1..300; a non-integer is 422 |
+  | `before_id` | integer >= 1; only rows with a smaller `id`; anything else is 422 |
+  | `category` | repeatable: `lifecycle`, `backups`, `schedules`, `players`, `changes`, `console`; any other value is 422; absent means all |
+
+  A page shorter than `limit` means no older matching row exists; request the next page with
+  `before_id` set to the smallest id received. 404 `Server not found` for an unknown server. A
+  `files_changed` row can be replaced by a merged row with a greater id, so a client that polls drops
+  a row no longer in the newest page.
+- `GET /events?limit=` → `ServerEventRead[]` plus `server_name`, for the ten Dashboard kinds only
+  (`started`, `stopped`, `crashed`, `crash_restart`, `crash_gave_up`, `backup_created`,
+  `backup_restored`, `backup_failed`, `schedule_failed`, `mods_updated`) and servers that still exist.
+  Same `limit`; no `before_id` or `category`.
+
+`ServerEventRead`: `id`, `server_id`, `created_at` (UTC), `kind`, `message` (plain text, at most 4000
+characters, then ` (+N more characters)`), `category` (never null), `touches_files` (`true`, `false`
+or `null` for unknown). The kinds are listed in the [data model](data-model.md#serverevent).
+
 ## Settings
-- `GET /settings` → `SettingRead[]` (key, label, help, unit, value, min, max, category)
-- `PATCH /settings` — `{key: value}` → updated `SettingRead[]`; 422 for an unknown key or an
-  out-of-range value
+- `GET /settings` → `SettingRead[]` (key, label, help, unit, value, min, max, category, `type`);
+  `type` is `int` or `bool` (a `bool` has `value` 0 or 1)
+- `PATCH /settings` — `{key: integer}` → updated `SettingRead[]`; send 0 or 1 for a `bool`. 422 with a
+  `detail` for an unknown key or an out-of-range value, 422 with the validation body for a
+  non-integer (a JSON boolean, a float or a string included). Nothing is written when any value is
+  invalid.
 
 ## Schedules
 - `GET /servers/{id}/schedules` · `POST …` · `PATCH …/{sid}` · `DELETE …/{sid}`
