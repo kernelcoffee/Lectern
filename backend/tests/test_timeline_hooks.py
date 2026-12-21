@@ -1210,11 +1210,24 @@ def test_a_list_file_read_mid_rewrite_is_not_taken_for_the_new_state(
 def test_an_undecodable_list_file_never_stops_the_typed_command(
     client, timeline, tmp_path, monkeypatch
 ):
-    """A list file that is not UTF-8, or JSON nested too deep to parse: the
-    command is still sent and kept as console text."""
+    """A list file that is not UTF-8, or one nested so deep that decoding it
+    overflows the stack: the command is still sent and kept as console text."""
+    from lectern.servers import playerlists
+
     sid, srv, sent, _ = _console_server(client, timeline, tmp_path, monkeypatch)
     (srv / "ops.json").write_bytes(b"\xff\xfe[]")
     (srv / "whitelist.json").write_text("[" * 100_000)
+    real_load = playerlists._load
+
+    def load(path: Path) -> list[dict]:
+        # Whether 100,000 open brackets overflow the stack (RecursionError) or
+        # only fail to parse depends on the stack the interpreter runs with,
+        # so the overflow is pinned here. The other outcome is the next test.
+        if path.name == "whitelist.json":
+            raise RecursionError("Stack overflow while decoding a JSON array")
+        return real_load(path)
+
+    monkeypatch.setattr(playerlists, "_load", load)
     with client.websocket_connect(f"/ws/servers/{sid}/console") as ws:
         ws.send_text("op Alex")
         ws.send_text("whitelist add Alex")
@@ -1225,6 +1238,22 @@ def test_an_undecodable_list_file_never_stops_the_typed_command(
         ("console_command", "whitelist add Alex", None),
         ("console_command", "list", None),
     ]
+
+
+def test_an_unparseable_list_file_reads_as_empty_and_its_line_is_kept(
+    client, timeline, tmp_path, monkeypatch
+):
+    """A list file that is not JSON reads as an empty list
+    (``playerlists._load``), so its line is watched like any list line. The
+    server confirming nothing, the line is kept as console text when the
+    watch ends."""
+    sid, srv, sent, watched = _console_server(client, timeline, tmp_path, monkeypatch)
+    (srv / "whitelist.json").write_text("[[")
+    with client.websocket_connect(f"/ws/servers/{sid}/console") as ws:
+        ws.send_text("whitelist add Alex")
+        _wait_for_watches(watched, 1)
+    assert sent == ["whitelist add Alex"]
+    assert _events(timeline, sid) == [("console_command", "whitelist add Alex", None)]
 
 
 def test_a_list_file_turning_undecodable_never_breaks_the_watch(
