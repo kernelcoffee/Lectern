@@ -95,6 +95,25 @@ three passes, in this order:
 A failed sweep is logged and tried again an hour later. Deleting a server deletes its events at once
 (`DELETE /api/servers/{id}` still answers 204 if that fails).
 
+## Record-switch stamp and sweep cutoff
+
+A switch that is off leaves no trace on the rows it hid, and a sweep deletes rows without leaving any.
+Two rows of the `Setting` table, which are not [app settings](../reference/configuration.md#app-settings)
+and are never listed or writable through `/api/settings`, let a reader of "what changed since X" know
+when the timeline cannot be trusted. [Skipping unchanged backups](backups.md#skipping-unchanged-scheduled-backups)
+reads both.
+
+| Key | Holds | Written |
+|---|---|---|
+| `timeline_recording_off_at` | the last moment the timeline was known to be incomplete (ISO-8601 UTC) | after a settings change that names any record switch (whatever its value), leaves one off, or follows a failed event write; at every startup; at every hourly sweep while a switch is off |
+| `timeline_swept_before` | the latest time before which the sweep may have deleted rows; never moves back | by each sweep, before it deletes; when the write fails the sweep deletes nothing |
+
+Writing the stamp never raises: a failure is logged and remembered in memory (`events.stamp_lost`), and
+a reader then trusts nothing until a stamp is written.
+
+An event the timeline fails to write sets the same in-memory flag (`events.mark_incomplete`). The next
+hourly sweep, settings change or startup writes it as the stamp.
+
 ## Dashboard feed
 
 `GET /api/events` returns only ten incident kinds, picked kind by kind through the index
