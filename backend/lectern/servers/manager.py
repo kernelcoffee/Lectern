@@ -94,6 +94,13 @@ class ServerManager:
         proc = self._procs.get(server_id)
         return proc if proc is not None and proc.running else None
 
+    def registered_process(self, server_id: str) -> ServerProcess | None:
+        """The registered process for a server whatever its state, including
+        one that has exited but whose pump has not reported it yet (and so is
+        not deregistered). Backups compare it across a zip to notice a process
+        that came, went or was replaced meanwhile."""
+        return self._procs.get(server_id)
+
     def running_processes(self) -> list[tuple[str, ServerProcess]]:
         """(server_id, process) for every currently-running server — used by the
         stats sampler to record a resource snapshot per tick."""

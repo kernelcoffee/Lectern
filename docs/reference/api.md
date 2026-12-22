@@ -21,6 +21,12 @@ upload, offering a resource pack in game, and the file manager beyond its upload
 - `GET /servers` · `POST /servers` (create) · `GET /servers/{id}` · `DELETE /servers/{id}`
 - `ServerDetailRead` (`GET /servers/{id}` and every endpoint returning a server's detail) carries
   `msmp: {connected, schema_version} | null` — null without a client (stopped, proxy, < 1.21.9)
+- `PATCH /servers/{id}` accepts an optional `backup_skip_unchanged` (JSON boolean, published in the
+  OpenAPI schema as an optional boolean with no default; false for
+  every server, proxies included but without effect there; a clone copies it). Any other value,
+  `null` included, answers 422 and stores nothing. A change records `settings_changed`
+  (`Settings changed: skip unchanged backups`, `touches_files` false). `ServerDetailRead` returns it.
+  What it does: [Backups](../explanation/backups.md#skipping-unchanged-scheduled-backups)
 - `POST /servers/{id}/action/{start|stop|restart|kill}`
 - `GET /servers/{id}/stats`
 - `GET/PATCH /servers/{id}/properties` (server.properties) → `{properties, definitions, applied_live}`
@@ -82,7 +88,9 @@ upload, offering a resource pack in game, and the file manager beyond its upload
   install, replacing the server's previous set of that type
 
 ## Backups
-- `GET /servers/{id}/backups` · `POST /servers/{id}/backups` (create)
+- `GET /servers/{id}/backups` · `POST /servers/{id}/backups` (create); `BackupRead` is `id`,
+  `server_id`, `filename`, `size_bytes`, `created_at`, `trigger`, and never the skip-decision columns.
+  A manual backup is never skipped
 - `POST /servers/{id}/backups/upload` — multipart `file`: adopt a whole-server zip as a backup
   (`trigger: "uploaded"`) → 201 `BackupRead`; 400 for an invalid archive or an uninstalled
   server, 404 unknown server, 413 over the `max_backup_upload_mb` tunable
@@ -127,7 +135,9 @@ or `null` for unknown). The kinds are listed in the [data model](data-model.md#s
 - `PATCH /settings` — `{key: integer}` → updated `SettingRead[]`; send 0 or 1 for a `bool`. 422 with a
   `detail` for an unknown key or an out-of-range value, 422 with the validation body for a
   non-integer (a JSON boolean, a float or a string included). Nothing is written when any value is
-  invalid.
+  invalid. `backup_skip_max_age_days` (category Backups, 1 to 365 days, default 7) is listed like
+  any other; the internal rows `timeline_recording_off_at` and `timeline_swept_before` are never
+  listed and answer 422 `Unknown setting`.
 
 ## Schedules
 - `GET /servers/{id}/schedules` · `POST …` · `PATCH …/{sid}` · `DELETE …/{sid}`

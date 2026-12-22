@@ -13,6 +13,21 @@ settings: **Stop server for backup**, **Backup exclusions** and **Backups to kee
 
 To do it every night, add a **Back up server** schedule on the **Schedule** tab.
 
+## Skip scheduled backups of an idle server
+
+1. Open the server and its **Properties** tab.
+2. Under Lectern settings, set **Skip scheduled backups when nothing changed** to true and save. The
+   field is not shown for a proxy, whose backups are never skipped.
+
+A recurring backup schedule then writes nothing when nothing changed since the newest backup. The
+**Timeline** tab shows `Backup skipped: nothing changed since <file>` under Schedules. A backup is still
+made once the newest is older than **Back up at least every** on the **Settings** page (7 days by
+default). Manual backups, the backup before a version change and one-time schedules are never skipped.
+
+If a skipped run was not what you expected, or a server never skips, see how the
+[decision is made](../explanation/backups.md#skipping-unchanged-scheduled-backups): a timeline record
+switch that is off, a restart of Lectern, someone online, or a command schedule each make the run archive.
+
 ## Restore a backup
 
 1. Stop the server. **Restore** stays disabled while it runs.

@@ -83,6 +83,10 @@ class StatsSampler:
         self._task: asyncio.Task | None = None
         # server_id -> latest computed on-disk size (in-memory cache).
         self._sizes: dict[str, SizeInfo] = {}
+        # server_id -> when a sample last saw anyone online. Unlike the rows
+        # (pruned to ``RETENTION``) it reaches back to Lectern's start, which
+        # the skip decision of scheduled backups relies on (backup_skip.py).
+        self._players_seen: dict[str, datetime] = {}
 
     # --- lifecycle -----------------------------------------------------------
 
@@ -101,6 +105,11 @@ class StatsSampler:
 
     def size_of(self, server_id: str) -> SizeInfo | None:
         return self._sizes.get(server_id)
+
+    def players_seen_at(self, server_id: str) -> datetime | None:
+        """When a sample last saw anyone online on the server since Lectern
+        started, or None."""
+        return self._players_seen.get(server_id)
 
     # --- loop ----------------------------------------------------------------
 
@@ -129,6 +138,9 @@ class StatsSampler:
                     continue
                 port = effective_port(server)
             ping = await stats_mod.server_list_ping("127.0.0.1", port)
+            if ping is not None and ping.online > 0:
+                # Before the row: a failed write must not lose the sighting.
+                self._players_seen[server_id] = _now()
             self._record(server_id, usage, ping)
 
         if compute_sizes:

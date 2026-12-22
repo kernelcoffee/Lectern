@@ -8,6 +8,8 @@ with "no such column" until someone deletes it.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 from sqlalchemy import text
 from sqlmodel import Session, SQLModel, create_engine, select
 
@@ -216,3 +218,97 @@ def test_failed_backfill_is_logged_and_startup_continues(tmp_path, caplog):
     with caplog.at_level("ERROR", logger="lectern.events"):
         backfill_categories(engine)
     assert "category of older events failed" in caplog.text
+
+
+# The server and backup tables before skipping unchanged backups existed.
+_OLD_SERVER = """
+CREATE TABLE server (
+    id VARCHAR NOT NULL PRIMARY KEY,
+    name VARCHAR NOT NULL,
+    path VARCHAR NOT NULL,
+    type VARCHAR NOT NULL,
+    mc_version VARCHAR NOT NULL,
+    loader_version VARCHAR,
+    java_major INTEGER,
+    java_path VARCHAR,
+    server_jar VARCHAR NOT NULL,
+    port INTEGER NOT NULL,
+    memory_mb INTEGER NOT NULL,
+    jvm_args VARCHAR NOT NULL,
+    whitelist BOOLEAN NOT NULL,
+    seed VARCHAR NOT NULL,
+    auto_start BOOLEAN NOT NULL,
+    auto_start_delay INTEGER NOT NULL,
+    crash_restart BOOLEAN NOT NULL,
+    stop_command VARCHAR NOT NULL,
+    shutdown_timeout INTEGER NOT NULL,
+    log_retention_days INTEGER NOT NULL,
+    backup_excluded VARCHAR NOT NULL,
+    backup_max INTEGER NOT NULL,
+    backup_compress BOOLEAN NOT NULL,
+    backup_stop_server BOOLEAN NOT NULL,
+    status VARCHAR NOT NULL,
+    created_at DATETIME NOT NULL
+)
+"""
+_OLD_BACKUP = """
+CREATE TABLE backup (
+    id VARCHAR NOT NULL PRIMARY KEY,
+    server_id VARCHAR NOT NULL,
+    filename VARCHAR NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at DATETIME NOT NULL,
+    "trigger" VARCHAR NOT NULL
+)
+"""
+
+
+def _old_server_and_backup_db(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path}/backups.sqlite")
+    with engine.begin() as conn:
+        conn.execute(text(_OLD_SERVER))
+        conn.execute(text(_OLD_BACKUP))
+        conn.execute(
+            text(
+                "INSERT INTO server VALUES ('s1', 'Old', '/srv/old', 'vanilla', '1.21', NULL,"
+                " 21, NULL, 'server.jar', 25565, 2048, '', 1, '', 0, 10, 0, 'stop', 60, 0,"
+                " 'logs', 10, 1, 0, 'stopped', '2026-01-01 00:00:00')"
+            )
+        )
+        conn.execute(
+            text(
+                "INSERT INTO backup VALUES ('b1', 's1', '20260101-000000-000000.zip', 42,"
+                " '2026-01-01 00:00:00', 'scheduled')"
+            )
+        )
+    return engine
+
+
+def test_old_server_and_backup_gain_the_skip_columns(tmp_path):
+    from lectern.models import Backup, Server
+
+    engine = _old_server_and_backup_db(tmp_path)
+    SQLModel.metadata.create_all(engine)  # no-op for the existing tables
+    _add_missing_columns(engine)
+
+    with Session(engine) as session:
+        server = session.get(Server, "s1")
+        assert server.backup_skip_unchanged is False
+        backup = session.get(Backup, "b1")
+        assert (backup.event_marker, backup.started_at, backup.excluded) == (None, None, None)
+        assert backup.filename == "20260101-000000-000000.zip" and backup.size_bytes == 42
+        # And the upgraded tables take the new values.
+        server.backup_skip_unchanged = True
+        backup.event_marker = 7
+        backup.started_at = datetime(2026, 1, 1, tzinfo=UTC)
+        backup.excluded = "logs"
+        session.add(server)
+        session.add(backup)
+        session.commit()
+
+    # The second start changes nothing and raises nothing.
+    _add_missing_columns(engine)
+    with Session(engine) as session:
+        assert session.get(Server, "s1").backup_skip_unchanged is True
+        assert session.get(Backup, "b1").event_marker == 7
+        assert session.get(Backup, "b1").excluded == "logs"

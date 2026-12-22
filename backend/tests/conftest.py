@@ -42,13 +42,16 @@ def engine_fixture():
 @pytest.fixture(name="timeline")
 def timeline_fixture(engine, monkeypatch):
     """Point the event writers (``lectern.events``, which use their own module
-    engine) at the test's in-memory engine, with no burst or insert state left
-    over from another test. Returns the engine, to read the rows back."""
+    engine) at the test's in-memory engine, with no burst, insert or
+    lost-write state left over from another test. Returns the engine, to read
+    the rows back."""
     from lectern import events
 
     monkeypatch.setattr(events, "engine", engine)
     monkeypatch.setattr(events, "_bursts", {})
     monkeypatch.setattr(events, "_inserts", {})
+    monkeypatch.setattr(events, "_stamp_lost", False)
+    monkeypatch.setattr(events, "_losses", 0)
     return engine
 
 

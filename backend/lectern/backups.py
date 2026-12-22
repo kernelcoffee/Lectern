@@ -28,6 +28,16 @@ The ``backup_created`` event says how the world was flushed. Files can still
 change during the zip (player data on logout), so ``session.lock`` and
 unreadable files are skipped rather than failing the backup.
 
+Every archive Lectern writes (not an upload) also stores, for the skip
+decision of scheduled backups (backup_skip.py, docs/explanation/backups.md),
+when it began, the timeline's highest event id at that moment and the
+exclusions it was written with. The id is stored only when the archive can
+vouch for the world: nobody online and every record switch on when it began,
+the world flushed (through the console only after a quiet spell with nothing
+that counts as a change), no file missed, and no process of the server started, stopped,
+crashed or was replaced during the zip (its state, its registered process
+object, running or exited, and its lifecycle events are all checked).
+
 Restore is the dangerous direction, so it is deliberately conservative:
 the server must be stopped; the archive is validated first; the current
 directory is moved aside and only deleted after a fully successful extract
@@ -41,19 +51,24 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import shutil
 import weakref
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
 from sqlmodel import Session, select
 
-from . import app_settings, events
+from . import app_settings, backup_skip, events
 from .config import get_settings
 from .models import Backup, Server
 from .servers import msmp
 from .servers.types import is_proxy_type
+
+if TYPE_CHECKING:
+    from .servers.process import ServerProcess
 
 log = logging.getLogger(__name__)
 
@@ -62,6 +77,10 @@ _SAVE_TIMEOUT = 120.0
 # The console ``save-all flush`` gives no completion signal Lectern waits on;
 # this pause lets a small world finish writing before the zip starts.
 _CONSOLE_FLUSH_GRACE = 2.0
+# After a stop for a backup, how long to wait for the exited process's pump
+# to report it (``_stop_reported``), and how often to look.
+_STOP_REPORT_TIMEOUT = 10.0
+_STOP_REPORT_POLL = 0.05
 # One save bracket per server at a time (see ``_bracket_lock``). Weak values:
 # a lock lives only while a backup holds or waits on it, so ids of deleted
 # servers leave nothing behind.
@@ -119,34 +138,47 @@ def sweep_stale_parts(session: Session) -> int:
 # --- create -------------------------------------------------------------------
 
 
-def _write_archive(server_dir: Path, dest: Path, *, prefixes: list[str], compress: bool) -> int:
+class _Written(NamedTuple):
+    size: int  # archive size in bytes
+    missed: int  # files that vanished or could not be read during the walk
+
+
+def _write_archive(
+    server_dir: Path, dest: Path, *, prefixes: list[str], compress: bool
+) -> _Written:
     """Zip ``server_dir`` into ``dest`` (blocking — run in a thread).
-    Returns the archive size in bytes."""
+    Returns the archive size and how many files it missed because they
+    vanished or could not be read (``session.lock``, exclusions and staged
+    uploads are left out on purpose and not counted)."""
     if dest.resolve().is_relative_to(server_dir.resolve()):
         raise BackupError("Backup destination must be outside the server directory")
     dest.parent.mkdir(parents=True, exist_ok=True)
     method = zipfile.ZIP_DEFLATED if compress else zipfile.ZIP_STORED
     tmp = dest.with_suffix(".part")
+    missed = 0
     try:
         with zipfile.ZipFile(tmp, "w", method) as zf:
             for path in sorted(server_dir.rglob("*")):
-                if not path.is_file():
-                    continue
                 rel = path.relative_to(server_dir)
                 if _is_excluded(rel, prefixes) or rel.name == "session.lock":
                     continue
                 if _is_upload_part(rel):
                     continue  # a file-manager upload in flight (or orphaned)
+                if not path.is_file():
+                    if not os.path.lexists(path):
+                        missed += 1  # listed by the walk, gone before it was read
+                    continue
                 try:
                     zf.write(path, rel.as_posix())
                 except OSError:
                     # A file vanished or is unreadable mid-walk (running
                     # server) — skip it rather than fail the whole backup.
+                    missed += 1
                     continue
         tmp.replace(dest)
     finally:
         tmp.unlink(missing_ok=True)
-    return dest.stat().st_size
+    return _Written(dest.stat().st_size, missed)
 
 
 def _bracket_lock(server_id: str) -> asyncio.Lock:
@@ -225,6 +257,11 @@ async def create_backup(
 async def _create(
     session: Session, server: Server, server_dir: Path, trigger: str, was_running: bool
 ) -> Backup:
+    # First, before any stop or flush: when the archive began and the
+    # timeline's highest id then (backup_skip.py). Runs inside the bracket
+    # lock, so a backup that waited its turn begins when it gets it.
+    snap = backup_skip.snapshot(session, server)
+    excluded = server.backup_excluded
     # Optionally take the server down for a consistent snapshot.
     from .servers.manager import ManagerError, manager  # late import (cycle)
 
@@ -232,17 +269,29 @@ async def _create(
     bracket = (
         was_running and not server.backup_stop_server and not is_proxy_type(server.type)
     )
+    # Whether the server should still be up once the zip is written: a
+    # stopped server must not have started meanwhile, a stopped-for-backup
+    # one is down until the restart below, a bracketed one stays up.
+    up_during_zip = was_running and not server.backup_stop_server
     if was_running and server.backup_stop_server:
+        stopping = manager.registered_process(server.id)
         try:
             await manager.stop(server.id)
             while manager.is_running(server.id):
                 await asyncio.sleep(0.5)
+            await _stop_reported(server.id, stopping)
         except ManagerError as exc:
             events.record(
                 server.id, "backup_failed", f"could not stop server: {exc}"
             )
             raise BackupError(f"Could not stop server for backup: {exc}") from exc
 
+    # From here to the end of the zip no process may start, stop, crash or be
+    # replaced: the registered process now (running or not: one that exited
+    # unreported is still registered) and the timeline's highest id now,
+    # compared once the zip is written.
+    proc_before = manager.registered_process(server.id)
+    process_marker = backup_skip.event_id_now(session, server.id)
     filename = _new_filename()
     dest = _backups_dir(server.id) / filename
     saving_off = False
@@ -256,12 +305,20 @@ async def _create(
                 flushed = await _flush_running(server.id)
             except ManagerError:
                 flushed = NOT_FLUSHED  # stopped meanwhile: archive what is on disk
-        size = await asyncio.to_thread(
+        written = await asyncio.to_thread(
             _write_archive,
             server_dir,
             dest,
             prefixes=_excluded_prefixes(server),
             compress=server.backup_compress,
+        )
+        # Read before the restart below: a server that started, stopped,
+        # crashed or was restarted during the zip may have had files
+        # half-written in it, even when it ends in the state it began in.
+        steady = (
+            manager.is_running(server.id) == up_during_zip
+            and manager.registered_process(server.id) is proc_before
+            and not backup_skip.process_changed_since(session, server.id, process_marker)
         )
     except Exception as exc:
         events.record(server.id, "backup_failed", str(exc))
@@ -278,7 +335,13 @@ async def _create(
                 pass  # backup outcome matters more; the UI shows status
 
     backup = Backup(
-        server_id=server.id, filename=filename, size_bytes=size, trigger=trigger
+        server_id=server.id,
+        filename=filename,
+        size_bytes=written.size,
+        trigger=trigger,
+        started_at=snap.started_at,
+        event_marker=_vouched_marker(session, server.id, snap, flushed, written, steady),
+        excluded=excluded,
     )
     session.add(backup)
     session.commit()
@@ -287,6 +350,50 @@ async def _create(
     how = trigger if flushed is None else f"{trigger}, {flushed}"
     events.record(server.id, "backup_created", f"{filename} ({how})")
     return backup
+
+
+async def _stop_reported(server_id: str, stopping: ServerProcess | None) -> None:
+    """Wait, at most ``_STOP_REPORT_TIMEOUT`` seconds, until the process the
+    backup stopped is deregistered. Its exit is visible (``is_running``)
+    before its pump records ``stopped`` and drops it; reading the process and
+    the event id in between would see that report land during the zip and
+    leave the archive without a marker. On timeout the archive goes on: the
+    later report then only costs the marker."""
+    from .servers.manager import manager  # late import (cycle)
+
+    if stopping is None:
+        return
+    deadline = asyncio.get_running_loop().time() + _STOP_REPORT_TIMEOUT
+    while manager.registered_process(server_id) is stopping:
+        if asyncio.get_running_loop().time() >= deadline:
+            log.info("backup of %s: the stop was not reported in time", server_id)
+            return
+        await asyncio.sleep(_STOP_REPORT_POLL)
+
+
+def _vouched_marker(
+    session: Session,
+    server_id: str,
+    snap: backup_skip.StartSnapshot,
+    flushed: str | None,
+    written: _Written,
+    steady: bool,
+) -> int | None:
+    """The snapshot's marker when the archive can vouch for the world, else
+    None (a later skip decision then archives; docs/explanation/backups.md):
+    not when a running world was not flushed, files were missed, a process
+    started, stopped, crashed or was replaced during the zip, or a console
+    flush (unconfirmed) followed anything that counts as a change too closely
+    (``backup_skip.quiet_before``)."""
+    if snap.event_marker is None:
+        return None
+    if flushed == NOT_FLUSHED or written.missed or not steady:
+        return None
+    if flushed == FLUSHED_CONSOLE and not backup_skip.quiet_before(
+        session, server_id, snap.started_at
+    ):
+        return None
+    return snap.event_marker
 
 
 def _prune(session: Session, server: Server) -> None:
@@ -517,6 +624,12 @@ async def restore_backup(session: Session, server: Server, backup: Backup) -> No
     try:
         await asyncio.to_thread(_swap_restore, archive, Path(server.path))
     except Exception as exc:
-        events.record(server.id, "backup_failed", f"restore of {backup.filename}: {exc}")
+        # The directory may already hold the archive's world (a failure after
+        # the extract): this text counts as a change (backup_skip.py).
+        events.record(
+            server.id,
+            "backup_failed",
+            f"{backup_skip.RESTORE_FAILED_PREFIX}{backup.filename}: {exc}",
+        )
         raise
     events.record(server.id, "backup_restored", backup.filename)

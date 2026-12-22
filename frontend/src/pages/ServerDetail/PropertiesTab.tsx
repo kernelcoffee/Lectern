@@ -118,7 +118,21 @@ const SETTINGS_FIELDS: {
   { key: "backup_excluded", label: "Backup exclusions", type: "text", hint: "comma-separated paths, e.g. logs,cache" },
   { key: "backup_compress", label: "Compress backups", type: "boolean" },
   { key: "backup_stop_server", label: "Stop server for backup", type: "boolean", hint: "restarted afterwards" },
+  {
+    key: "backup_skip_unchanged",
+    label: "Skip scheduled backups when nothing changed",
+    type: "boolean",
+    hint: "a backup is still made once the newest is older than the limit on the Settings page (7 days by default)",
+  },
 ];
+
+/** The fields a server of this type can use: a proxy's backup is never
+ *  skipped, so the skip option has nothing to do there. */
+function settingsFieldsFor(type: ServerDetail["type"]) {
+  return SETTINGS_FIELDS.filter(
+    (f) => !(type === "velocity" && f.key === "backup_skip_unchanged"),
+  );
+}
 
 function LecternSettingsForm({
   server,
@@ -166,7 +180,7 @@ function LecternSettingsForm({
     <section className="space-y-3">
       <h3 className="text-sm font-medium text-slate-300">Lectern settings</h3>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-        {SETTINGS_FIELDS.map((f) => (
+        {settingsFieldsFor(server.type).map((f) => (
           <label key={f.key} className="block text-xs text-slate-400 space-y-1">
             <span>
               {f.label}
@@ -546,7 +560,9 @@ function SaveRow({
   onSave: () => void;
 }) {
   return (
-    <div className="flex items-center gap-3">
+    // Wraps so a long error (a validation body without spaces) stays on a
+    // phone's screen instead of widening the page.
+    <div className="flex flex-wrap items-center gap-3">
       <button
         onClick={onSave}
         disabled={!dirty || saving}
@@ -555,7 +571,7 @@ function SaveRow({
         {saving ? "Saving…" : "Save"}
       </button>
       {dirty && !saving && <span className="text-xs text-amber-400">unsaved changes</span>}
-      {error && <span className="text-xs text-red-400">{error}</span>}
+      {error && <span className="min-w-0 wrap-anywhere text-xs text-red-400">{error}</span>}
     </div>
   );
 }

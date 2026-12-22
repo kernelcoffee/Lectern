@@ -30,6 +30,16 @@ then hourly) deletes rows older than their category's days, trims each server
 to ``ROWS_PER_CATEGORY`` rows per category and drops the rows of servers that
 no longer exist. ``delete_for_server`` drops a deleted server's rows. No other
 code deletes event rows.
+
+A record switch that is off, or a write that failed, leaves no trace on the
+timeline, so the last moment the timeline was known to be incomplete is kept
+apart, in the ``RECORDING_OFF_KEY`` row of ``Setting`` (``stamp_recording_off``;
+written after a settings change that names a switch or leaves one off, at
+every startup, and at every sweep while a switch is off or a failed write is
+not yet stamped: ``mark_incomplete``, ``stamp_lost``). Likewise the sweep keeps, in the
+``SWEPT_BEFORE_KEY`` row, the latest time before which it may have deleted
+rows, whatever the retention was then. The skip decision for scheduled
+backups (backup_skip.py) reads both.
 """
 
 from __future__ import annotations
@@ -49,7 +59,8 @@ from sqlmodel import Session, col, select
 
 from . import app_settings
 from .db import engine
-from .models import EVENT_CATEGORIES, Server, ServerEvent
+from .models import EVENT_CATEGORIES, Server, ServerEvent, Setting
+from .servers.playerlists import as_utc
 
 log = logging.getLogger(__name__)
 
@@ -125,6 +136,8 @@ _SWITCHES: dict[str, str] = {
     "console": "timeline_record_console",
     "schedules": "timeline_record_schedules",
 }
+# The app-setting keys of the record switches.
+SWITCH_KEYS = frozenset(_SWITCHES.values())
 # A noise switch must not hide an incident: failed runs are always recorded.
 _ALWAYS_RECORDED = frozenset({"schedule_failed"})
 
@@ -159,6 +172,176 @@ def _recording(session: Session, category: str, kind: str) -> bool:
     if key is None or kind in _ALWAYS_RECORDED:
         return True
     return app_settings.get_int(session, key) != 0
+
+
+def switches_off(session: Session) -> list[str]:
+    """The categories whose record switch is off now, by the same test as
+    ``_recording`` (a stored or default 0)."""
+    return [
+        category
+        for category, key in _SWITCHES.items()
+        if app_settings.get_int(session, key) == 0
+    ]
+
+
+# --- the record-switch stamp -------------------------------------------------
+#
+# Nothing on the timeline says that a switch was off or that a write failed:
+# the events are simply missing. The ``RECORDING_OFF_KEY`` row of ``Setting``
+# (not a tunable, so never listed or editable through the settings API) holds
+# the last moment the timeline was known to be incomplete, as ISO-8601 UTC. A
+# reader of "what changed since X" (backup_skip.py,
+# docs/explanation/backups.md) cannot trust the timeline from before that
+# moment. Written after a settings change that names a switch or leaves one
+# off, at every sweep while a switch is off or a loss is not yet stamped, and
+# at every startup: nothing recorded what happened while Lectern was not
+# running, and a loss the previous run knew only in memory (``stamp_lost``)
+# would otherwise be forgotten.
+
+RECORDING_OFF_KEY = "timeline_recording_off_at"
+# Not a tunable either: the latest time before which the sweep may have
+# deleted rows of any category (``sweep``). Never moves back, so a retention
+# shortened and then lengthened again still shows.
+SWEPT_BEFORE_KEY = "timeline_swept_before"
+# Set when the timeline is known incomplete and no stamp says so yet: writing
+# the stamp failed, or an event could not be recorded (``mark_incomplete``).
+# Cleared by the next successful stamp unless another loss came in while it
+# was written (``_losses`` counts them). A reader then trusts no stretch of
+# the timeline. Writers run on the event loop, in the thread pool and in the
+# sweep's thread, hence the lock.
+_stamp_lost = False
+_losses = 0
+_loss_lock = threading.Lock()
+
+
+def stamp_lost() -> bool:
+    """Whether the timeline is known incomplete and no stamp records it yet:
+    the last attempt to write the stamp failed, or an event was dropped since."""
+    return _stamp_lost
+
+
+def mark_incomplete() -> None:
+    """Remember that the timeline missed something (a write failed). Only in
+    memory, so it never waits on the database: the next stamp (the hourly
+    sweep, a settings change, the next startup) makes it durable."""
+    global _stamp_lost, _losses
+    with _loss_lock:
+        _stamp_lost = True
+        _losses += 1
+
+
+def stamp_recording_off(session: Session) -> None:
+    """Write now (UTC) to the stamp row and commit. Never raises: a failure
+    is rolled back, logged by exception class and remembered (``stamp_lost``)."""
+    global _stamp_lost
+    with _loss_lock:
+        # Taken before the time: a loss reported after this point may be
+        # later than the stamp, and then must stay known.
+        seen = _losses
+    try:
+        value = datetime.now(UTC).isoformat()
+        row = session.get(Setting, RECORDING_OFF_KEY)
+        if row is None:
+            row = Setting(key=RECORDING_OFF_KEY, value=value)
+        else:
+            row.value = value
+        session.add(row)
+        session.commit()
+    except Exception as exc:
+        mark_incomplete()
+        log.warning(
+            "timeline: could not write the record-switch stamp (%s)",
+            type(exc).__name__,
+            exc_info=True,
+        )
+        try:
+            session.rollback()
+        except Exception as rollback_exc:
+            log.warning(
+                "timeline: rolling back the record-switch stamp failed (%s)",
+                type(rollback_exc).__name__,
+                exc_info=True,
+            )
+        return
+    with _loss_lock:
+        if _losses == seen:
+            _stamp_lost = False
+
+
+def _stored_time(session: Session, key: str) -> datetime | None:
+    """A ``Setting`` row holding an ISO-8601 time, as an aware UTC datetime
+    (a naive stored value is UTC), or None when the row does not exist.
+    Raises ``ValueError`` on a value that is not an ISO-8601 time."""
+    row = session.get(Setting, key)
+    if row is None:
+        return None
+    return as_utc(datetime.fromisoformat(row.value))
+
+
+def recording_off_at(session: Session) -> datetime | None:
+    """The stamp, or None when the timeline was never known incomplete.
+    Raises ``ValueError`` on a value that is not an ISO-8601 time: the caller
+    must then trust nothing."""
+    return _stored_time(session, RECORDING_OFF_KEY)
+
+
+def stamp_if_recording_off() -> None:
+    """Stamp when a switch is off now, or when a loss is known only in memory
+    (a failed stamp or a dropped event). Called by every sweep. Never raises."""
+    try:
+        with Session(engine) as session:
+            if switches_off(session) or stamp_lost():
+                stamp_recording_off(session)
+    except Exception as exc:
+        log.warning(
+            "timeline: could not read the record switches (%s)",
+            type(exc).__name__,
+            exc_info=True,
+        )
+
+
+def stamp_at_startup() -> None:
+    """Stamp unconditionally, once at startup: a switch off through its
+    environment default never passes through the settings PATCH, nothing was
+    recorded while Lectern was not running, and a stamp the previous run
+    failed to write is no longer known as lost. Never raises; a failure is
+    remembered (``stamp_lost``) for this run."""
+    try:
+        with Session(engine) as session:
+            stamp_recording_off(session)
+    except Exception as exc:
+        mark_incomplete()
+        log.warning(
+            "timeline: could not open a session for the startup stamp (%s)",
+            type(exc).__name__,
+            exc_info=True,
+        )
+
+
+def swept_before(session: Session) -> datetime | None:
+    """The latest time before which the sweep may have deleted rows, or None
+    when it never ran. Raises ``ValueError`` on a value that is not an
+    ISO-8601 time: the caller must then trust nothing."""
+    return _stored_time(session, SWEPT_BEFORE_KEY)
+
+
+def _record_swept_before(session: Session, cutoff: datetime) -> None:
+    """Move the ``SWEPT_BEFORE_KEY`` row forward to ``cutoff`` and commit;
+    never back. An unreadable stored value is replaced by now, the safe
+    bound. Raises on a failed write: the sweep then deletes nothing."""
+    try:
+        stored = swept_before(session)
+    except ValueError:
+        stored, cutoff = None, max(cutoff, datetime.now(UTC))
+    if stored is not None and stored >= cutoff:
+        return
+    row = session.get(Setting, SWEPT_BEFORE_KEY)
+    if row is None:
+        row = Setting(key=SWEPT_BEFORE_KEY, value=cutoff.isoformat())
+    else:
+        row.value = cutoff.isoformat()
+    session.add(row)
+    session.commit()
 
 
 def _not_newest() -> ColumnElement[bool]:
@@ -222,6 +405,9 @@ def record(
             )
             session.commit()
     except Exception:
+        # The timeline now misses an event: a reader of "what changed since"
+        # must not trust it (backup_skip.py).
+        mark_incomplete()
         # Never the message (a console command may hold a password); the
         # engine hides SQL parameters (db.py).
         log.exception("timeline: could not record %r for server %s", kind[:100], server_id)
@@ -305,6 +491,7 @@ def record_file_change(server_id: str, what: str) -> None:
             _bursts[server_id] = _Burst(row_id, count, phrases, now)
         except Exception:
             _bursts.pop(server_id, None)
+            mark_incomplete()
             log.exception("timeline: could not record a file change for server %s", server_id)
             return
     _count_insert(server_id, "changes")
@@ -396,7 +583,12 @@ def retention_days(session: Session, category: str) -> int:
 def sweep() -> None:
     """One retention pass (synchronous; run in a thread). Each step runs in
     its own short transactions and a failing step is logged without stopping
-    the others. Never raises."""
+    the others. Never raises. Starts by renewing the record-switch stamp
+    while a switch is off, so the stamp keeps moving even if writing it
+    failed when the switch was turned off. Expired rows are deleted only once
+    the latest cutoff is stored (``SWEPT_BEFORE_KEY``); when that write fails
+    they wait for the next pass."""
+    stamp_if_recording_off()
     _reset_insert_counts()
     try:
         _delete_batched(
@@ -404,11 +596,20 @@ def sweep() -> None:
         )
     except Exception:
         log.exception("timeline sweep: deleting the events of deleted servers failed")
-    for category in CATEGORIES:
+    cutoffs: dict[str, datetime] = {}
+    try:
+        with Session(engine) as session:
+            now = datetime.now(UTC)
+            cutoffs = {
+                category: now - timedelta(days=retention_days(session, category))
+                for category in CATEGORIES
+            }
+            _record_swept_before(session, max(cutoffs.values()))
+    except Exception:
+        log.exception("timeline sweep: storing the retention cutoff failed, nothing expired")
+        cutoffs = {}
+    for category, cutoff in cutoffs.items():
         try:
-            with Session(engine) as session:
-                days = retention_days(session, category)
-            cutoff = datetime.now(UTC) - timedelta(days=days)
             _delete_batched(
                 engine,
                 _category_condition(category) & (col(ServerEvent.created_at) < cutoff),

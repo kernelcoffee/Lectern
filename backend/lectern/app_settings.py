@@ -1,11 +1,15 @@
 """Runtime-editable app settings (the Settings UI).
 
 A small registry of **tunables** — app-level knobs safe to change while running
-(upload caps, the restore disk reserve, the create-form default memory, the
-event timeline's retention days and record switches). A tunable is a whole
+(upload caps, the restore disk reserve, the age after which an unchanged
+server is backed up anyway, the create-form default memory, the event
+timeline's retention days and record switches). A tunable is a whole
 number or a switch (``type="bool"``, stored as 0 or 1). Each has
 an env/config default (from ``config.Settings``); a UI edit persists an override in the ``Setting``
 table (key/value), so the effective value is *DB override → config default*.
+The ``Setting`` table also holds two rows that are not tunables and are never
+listed or editable here: ``events.RECORDING_OFF_KEY`` and
+``events.SWEPT_BEFORE_KEY``.
 
 Deployment settings (``LECTERN_DATA``, host, port) are intentionally **not**
 here — changing those at runtime doesn't make sense; they stay env-only.
@@ -34,13 +38,20 @@ class Tunable:
     type: SettingType = "int"
 
 
+# The per-server option these settings limit, by its Properties tab label.
+_SKIP_OPTION = '"Skip scheduled backups when nothing changed"'
 _DAYS_HELP = (
     "How many days {what} stay on the timeline. Older ones are deleted "
-    "automatically within the hour."
+    "automatically within the hour. A server set to " + _SKIP_OPTION + " backs "
+    "up anyway once its newest backup is older than this."
+)
+_SWITCH_OFF_BACKUPS = (
+    "While it is off, a server set to " + _SKIP_OPTION + " backs up on every "
+    "scheduled run."
 )
 _SWITCH_HELP = (
     "When off, {what} are not recorded at all, so nothing done while it is off "
-    "ever shows on the timeline."
+    "ever shows on the timeline. " + _SWITCH_OFF_BACKUPS
 )
 
 
@@ -88,6 +99,17 @@ TUNABLES: dict[str, Tunable] = {
             "MB", 0, 1048576, "restore_disk_reserve_mb", "Backups",
         ),
         Tunable(
+            "backup_skip_max_age_days",
+            "Back up at least every",
+            "A server set to " + _SKIP_OPTION + " (Properties tab) still gets a "
+            "scheduled backup once its newest backup is this old. This covers what "
+            "Lectern cannot see: files edited on the host, commands typed in game, a "
+            "world running with nobody online. It also backs up on every run while a "
+            "Timeline record switch is off, once its newest backup is older than a "
+            "Timeline 'Keep' setting, and on the first run after Lectern restarts.",
+            "days", 1, 365, "backup_skip_max_age_days", "Backups",
+        ),
+        Tunable(
             "default_memory_mb",
             "Default server memory",
             "Memory pre-filled for a new server in the create form.",
@@ -128,7 +150,7 @@ TUNABLES: dict[str, Tunable] = {
             "schedules",
             "Record schedule runs",
             "When off, successful schedule runs are not recorded. Failed runs are "
-            "always recorded.",
+            "always recorded. " + _SWITCH_OFF_BACKUPS,
         ),
     )
 }

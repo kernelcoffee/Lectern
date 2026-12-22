@@ -36,6 +36,20 @@ The environment variables only set their defaults (a value saved on the Settings
 The restore disk reserve is the free space a restore must leave on the disk once the backup is
 unpacked; `0` keeps only the check that the backup fits.
 
+### Backup settings
+
+On the Settings page under **Backups**. It limits the per-server option *Skip scheduled backups when
+nothing changed* ([how it decides](../explanation/backups.md#skipping-unchanged-scheduled-backups)).
+
+| Variable | Default | Allowed | Settings label | API key |
+|---|---|---|---|---|
+| `LECTERN_BACKUP_SKIP_MAX_AGE_DAYS` | `7` | 1 to 365 days | Back up at least every | `backup_skip_max_age_days` |
+
+A server with the option on still gets a scheduled backup once its newest backup is this old. A value
+outside the range in the environment is read as the nearest bound, so the limit cannot be switched off.
+It also bounds what Lectern cannot see: files edited on the host, commands typed in game, a world running
+with nobody online. A stored value applies to the next scheduled run.
+
 ### Timeline settings
 
 The [event timeline](../explanation/timeline.md) keeps each category for a number of days, and four
@@ -55,6 +69,9 @@ have no switch, and a failed schedule run is recorded even with the schedule swi
 | `LECTERN_TIMELINE_RECORD_CHANGES` | on | 0 or 1 | Record changes made in Lectern | `timeline_record_changes` |
 | `LECTERN_TIMELINE_RECORD_CONSOLE` | on | 0 or 1 | Record console commands | `timeline_record_console` |
 | `LECTERN_TIMELINE_RECORD_SCHEDULES` | on | 0 or 1 | Record schedule runs | `timeline_record_schedules` |
+
+While a timeline record switch is off, a server set to skip unchanged backups backs up on every
+scheduled run.
 
 ## Host and Origin check
 

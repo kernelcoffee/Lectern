@@ -7,6 +7,7 @@ import asyncio
 import json
 from pathlib import Path
 
+import pytest
 from sqlmodel import Session, select
 
 from lectern.models import ContentItem, Server
@@ -406,3 +407,110 @@ def test_clone_uninstalled_409(client):
         "/api/servers", json={"name": "Inst", "type": "vanilla", "mc_version": "1.21"}
     ).json()["id"]
     assert client.post(f"/api/servers/{sid}/clone", json={}).status_code == 409
+
+
+# --- skip unchanged scheduled backups (per-server option) ----------------------
+
+
+def _settings_events(engine, sid: str) -> list[tuple[str, bool | None]]:
+    from lectern.models import ServerEvent
+
+    with Session(engine) as s:
+        rows = s.exec(
+            select(ServerEvent)
+            .where(ServerEvent.server_id == sid, ServerEvent.kind == "settings_changed")
+            .order_by(ServerEvent.id)
+        ).all()
+        return [(r.message, r.touches_files) for r in rows]
+
+
+def test_skip_unchanged_defaults_to_false(client):
+    sid = _create(client, "Fresh").json()["id"]
+    assert client.get(f"/api/servers/{sid}").json()["backup_skip_unchanged"] is False
+
+
+def test_skip_unchanged_on_a_proxy_is_present(client):
+    sid = client.post(
+        "/api/servers", json={"name": "P", "type": "velocity", "mc_version": "3.4.0"}
+    ).json()["id"]
+    assert client.get(f"/api/servers/{sid}").json()["backup_skip_unchanged"] is False
+
+
+def test_skip_unchanged_round_trip_records_one_event(client, engine, timeline):
+    sid = _create(client, "Opt").json()["id"]
+    before = client.get(f"/api/servers/{sid}").json()
+
+    resp = client.patch(f"/api/servers/{sid}", json={"backup_skip_unchanged": True})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["backup_skip_unchanged"] is True
+    assert {k: v for k, v in body.items() if k != "backup_skip_unchanged"} == {
+        k: v for k, v in before.items() if k != "backup_skip_unchanged"
+    }
+    assert client.get(f"/api/servers/{sid}").json()["backup_skip_unchanged"] is True
+    with Session(engine) as s:
+        assert s.get(Server, sid).backup_skip_unchanged is True
+    assert _settings_events(engine, sid) == [("Settings changed: skip unchanged backups", False)]
+
+    # The same value again: no change, no event.
+    assert client.patch(f"/api/servers/{sid}", json={"backup_skip_unchanged": True}).json()[
+        "backup_skip_unchanged"
+    ] is True
+    assert len(_settings_events(engine, sid)) == 1
+
+    # Joined with the other labels as before.
+    client.patch(f"/api/servers/{sid}", json={"backup_max": 3, "backup_skip_unchanged": False})
+    assert _settings_events(engine, sid)[-1] == (
+        "Settings changed: backups kept, skip unchanged backups",
+        False,
+    )
+
+
+def test_skip_unchanged_omitted_keeps_the_stored_value(client, engine):
+    sid = _create(client, "Keep").json()["id"]
+    client.patch(f"/api/servers/{sid}", json={"backup_skip_unchanged": True})
+    resp = client.patch(f"/api/servers/{sid}", json={"memory_mb": 1024})
+    assert resp.status_code == 200
+    assert resp.json()["backup_skip_unchanged"] is True
+
+
+@pytest.mark.parametrize("value", ["true", 1, 0, "yes", None, {}, [], 1.0])
+def test_skip_unchanged_rejects_anything_but_a_boolean(client, engine, timeline, value):
+    sid = _create(client, "Strict").json()["id"]
+    resp = client.patch(
+        f"/api/servers/{sid}",
+        json={"name": "Renamed", "memory_mb": 4096, "backup_skip_unchanged": value},
+    )
+    assert resp.status_code == 422
+    detail = resp.json()["detail"]
+    assert isinstance(detail, list)
+    assert any(err["loc"][-1] == "backup_skip_unchanged" for err in detail)
+    with Session(engine) as s:
+        row = s.get(Server, sid)
+        assert (row.name, row.memory_mb, row.backup_skip_unchanged) == ("Strict", 2048, False)
+    assert _settings_events(engine, sid) == []
+
+
+def test_skip_unchanged_schema_publishes_a_boolean_only(client):
+    """The published schema says what the PATCH accepts: a boolean, optional,
+    neither null nor a default (omitted keeps the stored value)."""
+    schema = client.get("/openapi.json").json()["components"]["schemas"]
+    update = schema["ServerSettingsUpdate"]
+    field = update["properties"]["backup_skip_unchanged"]
+    assert field == {"type": "boolean", "title": "Backup Skip Unchanged"}
+    assert "backup_skip_unchanged" not in update.get("required", [])
+
+
+def test_skip_unchanged_patch_of_a_missing_server_is_404(client):
+    resp = client.patch("/api/servers/nope", json={"backup_skip_unchanged": True})
+    assert resp.status_code == 404
+    assert resp.json()["detail"] == "Server not found"
+
+
+def test_clone_carries_skip_unchanged(client, engine, tmp_path):
+    src = _installed_with_content(client, engine, tmp_path)
+    client.patch(f"/api/servers/{src}", json={"backup_skip_unchanged": True})
+    resp = client.post(f"/api/servers/{src}/clone", json={})
+    assert resp.status_code == 201, resp.text
+    clone = client.get(f"/api/servers/{resp.json()['id']}").json()
+    assert clone["backup_skip_unchanged"] is True

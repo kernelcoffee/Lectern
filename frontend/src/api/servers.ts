@@ -66,6 +66,9 @@ export interface ServerDetail extends Server {
   backup_max: number;
   backup_compress: boolean;
   backup_stop_server: boolean;
+  /** Skip a recurring scheduled backup when nothing changed since the last
+   *  one; no effect on proxies. */
+  backup_skip_unchanged: boolean;
   eula_accepted: boolean;
   running: boolean;
   /** Server Management Protocol client state; null when no client exists
@@ -127,6 +130,7 @@ export interface ServerSettingsUpdate {
   backup_max?: number;
   backup_compress?: boolean;
   backup_stop_server?: boolean;
+  backup_skip_unchanged?: boolean;
 }
 
 /** Backend metadata for one well-known server.properties key. */

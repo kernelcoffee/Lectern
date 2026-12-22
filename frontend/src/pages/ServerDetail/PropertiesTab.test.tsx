@@ -2,7 +2,7 @@
 // The per-row "applies now / applies at next start" hints must match what the
 // backend will actually do (live only while the server is `running` with a
 // connected client) and must not outlive a stop or a restart.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PropertyDefinition, ServerDetail, ServerStatus } from "../../api/servers";
 import { ToastProvider } from "../../components/Toasts";
@@ -23,8 +23,18 @@ const definitions = { motd: def(true), "level-seed": def(false) };
 let fileProps: Record<string, string> = { motd: "hi", "level-seed": "1" };
 // Keys the stubbed PATCH reports as applied through the protocol.
 let liveOnPatch: string[] = [];
+// Answer of the stubbed PATCH /api/servers/srv (Lectern settings save).
+let settingsReply: () => Response = () => {
+  throw new Error("unexpected settings PATCH");
+};
+// Every request the stub saw, as "METHOD url".
+let requests: string[] = [];
 
-function server(status: ServerStatus, connected: boolean | null): ServerDetail {
+function server(
+  status: ServerStatus,
+  connected: boolean | null,
+  over: Partial<ServerDetail> = {},
+): ServerDetail {
   return {
     id: "srv",
     name: "srv",
@@ -46,9 +56,11 @@ function server(status: ServerStatus, connected: boolean | null): ServerDetail {
     backup_max: 5,
     backup_compress: true,
     backup_stop_server: false,
+    backup_skip_unchanged: false,
     eula_accepted: true,
     running: status === "running",
     msmp: connected === null ? null : { connected, schema_version: "3.1.0" },
+    ...over,
   };
 }
 
@@ -62,9 +74,17 @@ function json(body: unknown) {
 beforeEach(() => {
   fileProps = { motd: "hi", "level-seed": "1" };
   liveOnPatch = [];
+  requests = [];
+  settingsReply = () => {
+    throw new Error("unexpected settings PATCH");
+  };
   vi.stubGlobal(
     "fetch",
     vi.fn(async (url: string, init?: RequestInit) => {
+      requests.push(`${init?.method ?? "GET"} ${url}`);
+      if (url === "/api/servers/srv" && init?.method === "PATCH") {
+        return settingsReply();
+      }
       if (url === "/api/servers/srv/properties" && (!init || !init.method)) {
         return json({ properties: fileProps, definitions, applied_live: [] });
       }
@@ -96,10 +116,10 @@ function rowLabel(key: string): HTMLLabelElement {
   return label;
 }
 
-function ui(s: ServerDetail) {
+function ui(s: ServerDetail, onServerUpdate: (s: ServerDetail) => void = () => {}) {
   return (
     <ToastProvider>
-      <PropertiesTab serverId="srv" server={s} onServerUpdate={() => {}} />
+      <PropertiesTab serverId="srv" server={s} onServerUpdate={onServerUpdate} />
     </ToastProvider>
   );
 }
@@ -409,5 +429,111 @@ describe("PropertiesTab after a failed save", () => {
     await saveProperties();
     await waitFor(() => expect(screen.getByText("failed with 504")).toBeTruthy());
     expect((screen.getByPlaceholderText("key") as HTMLInputElement).value).toBe("mod-key");
+  });
+});
+
+describe("PropertiesTab skip unchanged backups option", () => {
+  const LABEL = /^Skip scheduled backups when nothing changed/;
+  const skipSelect = () =>
+    screen.getByRole<HTMLSelectElement>("combobox", { name: LABEL });
+
+  /** The Save button of the section headed "Lectern settings", not the server.properties one. */
+  function settingsSaveButton(): HTMLButtonElement {
+    const section = screen.getByRole("heading", { name: "Lectern settings" }).closest("section");
+    if (!section) throw new Error("no Lectern settings section");
+    return within(section).getByRole<HTMLButtonElement>("button", { name: "Save" });
+  }
+
+  async function saveSettings() {
+    await act(async () => {
+      fireEvent.click(settingsSaveButton());
+    });
+  }
+
+  /** The init of the one PATCH /api/servers/srv the form sent. */
+  function settingsPatch(): RequestInit {
+    const calls = vi
+      .mocked(globalThis.fetch)
+      .mock.calls.filter(([url, init]) => url === "/api/servers/srv" && init?.method === "PATCH");
+    expect(calls).toHaveLength(1);
+    const init = calls[0][1];
+    if (!init) throw new Error("PATCH sent without init");
+    return init;
+  }
+
+  it("shows its label and hint and reflects the stored value", async () => {
+    const { rerender } = render(ui(server("stopped", null, { backup_skip_unchanged: true })));
+    await waitFor(() => rowLabel("motd"));
+    const select = skipSelect();
+    expect(select.value).toBe("true");
+    expect(select.closest("label")?.textContent).toContain(
+      "Skip scheduled backups when nothing changed — a backup is still made once the newest is older than the limit on the Settings page (7 days by default)",
+    );
+    rerender(ui(server("stopped", null, { backup_skip_unchanged: false })));
+    expect(skipSelect().value).toBe("false");
+  });
+
+  it("saves a boolean through PATCH /api/servers/srv, alone in the body", async () => {
+    const saved = server("stopped", null, { backup_skip_unchanged: true });
+    settingsReply = () => json(saved);
+    const onServerUpdate = vi.fn();
+    render(ui(server("stopped", null), onServerUpdate));
+    await waitFor(() => rowLabel("motd"));
+    fireEvent.change(skipSelect(), { target: { value: "true" } });
+    await saveSettings();
+
+    await waitFor(() => expect(onServerUpdate).toHaveBeenCalledWith(saved));
+    const init = settingsPatch();
+    expect(init.method).toBe("PATCH");
+    const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+    expect(body).toEqual({ backup_skip_unchanged: true });
+    expect(typeof body.backup_skip_unchanged).toBe("boolean");
+    expect((await screen.findByRole("status")).textContent).toContain("Server settings saved.");
+    // No other request: the tab does not read /api/settings for the limit.
+    expect(requests).toEqual(["GET /api/servers/srv/properties", "PATCH /api/servers/srv"]);
+  });
+
+  it("shows a 422 inline next to Save and keeps the edit pending", async () => {
+    settingsReply = () =>
+      new Response(
+        JSON.stringify({
+          detail: [
+            {
+              type: "bool_type",
+              loc: ["body", "backup_skip_unchanged"],
+              msg: "Input should be a valid boolean",
+            },
+          ],
+        }),
+        { status: 422, headers: { "Content-Type": "application/json" } },
+      );
+    const onServerUpdate = vi.fn();
+    render(ui(server("stopped", null), onServerUpdate));
+    await waitFor(() => rowLabel("motd"));
+    fireEvent.change(skipSelect(), { target: { value: "true" } });
+    await saveSettings();
+
+    const message = await screen.findByText(/Input should be a valid boolean/);
+    const save = settingsSaveButton();
+    // Inline: in the Lectern settings Save row, not in a toast.
+    expect(message.parentElement).toBe(save.parentElement);
+    expect(message.closest("[role=alert], [role=status]")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(skipSelect().value).toBe("true");
+    expect(screen.getByText("unsaved changes")).toBeTruthy();
+    expect(save.disabled).toBe(false);
+    expect(screen.queryByText("Server settings saved.")).toBeNull();
+    expect(onServerUpdate).not.toHaveBeenCalled();
+  });
+
+  it("is not offered on a velocity proxy, whose other backup fields remain", () => {
+    render(ui(server("stopped", null, { type: "velocity" })));
+    expect(screen.queryByRole("combobox", { name: /^Skip scheduled backups/ })).toBeNull();
+    expect(screen.getByRole("spinbutton", { name: /^Backups to keep/ })).toBeTruthy();
+    expect(screen.getByRole("textbox", { name: /^Backup exclusions/ })).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: /^Compress backups/ })).toBeTruthy();
+    expect(screen.getByRole("combobox", { name: /^Stop server for backup/ })).toBeTruthy();
+    // A proxy has no server.properties form: nothing is fetched.
+    expect(requests).toEqual([]);
   });
 });

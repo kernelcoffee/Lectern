@@ -37,6 +37,7 @@ const detail = (id: string, name: string, type: string, status = "stopped") => (
   backup_max: 5,
   backup_compress: true,
   backup_stop_server: false,
+  backup_skip_unchanged: false,
   eula_accepted: true,
   running: false,
 });

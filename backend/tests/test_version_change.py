@@ -314,3 +314,37 @@ def test_backup_first_runs_a_backup(client, engine, changeable, tmp_path, monkey
     )
     assert resp.status_code == 200, resp.text
     assert calls == [server_id]
+
+
+def test_backup_first_archives_when_skipping_is_on_and_nothing_changed(
+    client, engine, changeable, timeline, tmp_path
+):
+    """The safety backup is never skipped: with the option on and an archive
+    made just before, it still writes a new one ahead of the change."""
+    from sqlmodel import col, select
+
+    from lectern.models import Backup, ServerEvent
+
+    server_id = _server_with_content(engine, tmp_path, [])
+    with Session(engine) as session:
+        server = session.get(Server, server_id)
+        server.backup_skip_unchanged = True
+        session.add(server)
+        session.commit()
+    assert client.post(f"/api/servers/{server_id}/backups").status_code == 201
+
+    resp = client.post(
+        f"/api/servers/{server_id}/version",
+        json={"mc_version": "1.21", "backup_first": True},
+    )
+    assert resp.status_code == 200, resp.text
+    with Session(engine) as session:
+        rows = session.exec(select(Backup).where(Backup.server_id == server_id)).all()
+        kinds = session.exec(
+            select(ServerEvent.kind)
+            .where(ServerEvent.server_id == server_id)
+            .order_by(col(ServerEvent.id))
+        ).all()
+    assert len(rows) == 2
+    assert kinds[:2] == ["backup_created", "backup_created"]
+    assert kinds.index("version_changed") > 1

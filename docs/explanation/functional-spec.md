@@ -340,13 +340,25 @@ view — install, enable/disable, update, remove — which is why one content pi
   fits on the disk once unpacked is checked when it is restored, not when it is uploaded. It
   counts toward retention and is capped by the *Backup upload limit* app setting (default
   16384 MB).
+- **F-B-6 — Skip unchanged scheduled backups.** A per-server option, off by default (Properties
+  tab, *Skip scheduled backups when nothing changed*), lets a recurring backup schedule of a game
+  server write no archive when nothing counted as a change since the server's newest backup began.
+  The skip is recorded as a `schedule_ran` event, `Backup skipped: nothing changed since <filename>`,
+  and prunes nothing and stops nothing. Changes that count are those Lectern recorded in the
+  [timeline](timeline.md) after that backup began, any console command or command schedule, a
+  player joining or leaving, and someone online now or when that backup began. Back up when in
+  doubt: a missing, unreadable or unknown signal, a record switch that is or was off, or a restart of
+  Lectern means the run archives. A backup is also made once the newest is older than the
+  *Back up at least every* app setting (7 days by default), for changes Lectern cannot see. A manual
+  backup, the backup before a version change, a one-time schedule and any backup of a proxy are never
+  skipped. See [Backups](backups.md#skipping-unchanged-scheduled-backups).
 
 ### Scheduling
 
 - **F-SC-1 — Scheduled actions.** The admin can schedule actions per server — **start**, **stop**,
   **restart**, **backup**, **update mods**, or **run a console command** — using a cron-style schedule,
   and enable or disable each schedule. A schedule can also be **one-time**: it deletes itself after it
-  has run.
+  has run. A recurring backup schedule can skip a run when nothing changed (F-B-6).
 
 ### Request origin check
 

@@ -7,15 +7,33 @@ listed yet; `models.py` has them all.
 
 | Table | Fields (summary) |
 |-------|------------------|
-| **Server** | `id` (uuid), `name`, `path`, `type` (vanilla\|fabric\|quilt\|neoforge\|forge\|velocity), `mc_version`, `loader_version`, `java_major`, `java_path`, `port`, `memory_mb`, `jvm_args`, `auto_start`, `crash_restart`, `stop_command` (default `stop`), `shutdown_timeout`, `status`, `created_at` |
+| **Server** | `id` (uuid), `name`, `path`, `type` (vanilla\|fabric\|quilt\|neoforge\|forge\|velocity), `mc_version`, `loader_version`, `java_major`, `java_path`, `port`, `memory_mb`, `jvm_args`, `auto_start`, `crash_restart`, `stop_command` (default `stop`), `shutdown_timeout`, `status`, `backup_skip_unchanged` (default false), `created_at` |
 | **ContentItem** | `id`, `server_id` (fk), `kind`, `source`, `project_id`, `version_id`, `slug`, `name`, `filename`, `sha512`, `channel` (release\|beta\|alpha — allowed release channel for updates), `enabled`, `installed_at` |
-| **Backup** | `id`, `server_id` (fk), `filename`, `size_bytes`, `created_at`, `trigger` (manual\|scheduled\|uploaded) |
+| **Backup** | `id`, `server_id` (fk), `filename`, `size_bytes`, `created_at`, `trigger` (manual\|scheduled\|uploaded), `started_at`, `event_marker`, `excluded`: see [below](#backup) |
 | **Schedule** | `id`, `server_id` (fk), `action` (start\|stop\|restart\|backup\|command\|update_mods), `cron`, `enabled` |
 | **ServerEvent** | `id` (the order), `server_id` (fk), `created_at`, `kind`, `message`, `category`, `touches_files`: see [below](#serverevent) |
-| **Setting** | `key`, `value`: overrides of the [app settings](configuration.md#app-settings) |
+| **Setting** | `key`, `value`: overrides of the [app settings](configuration.md#app-settings), plus two internal rows: see [below](#setting) |
 
 `Server.status` is one of `installing`, `install_failed`, `stopped`, `starting`, `running`,
 `stopping` or `crashed`, and is reconciled at startup.
+
+## Backup
+
+`started_at`, `event_marker` and `excluded` are nullable columns added to existing databases at startup;
+they are null on every row written before the upgrade and on uploads, and are never returned by the API.
+They serve the [skip decision](../explanation/backups.md#skipping-unchanged-scheduled-backups).
+
+| Column | Holds |
+|---|---|
+| `started_at` | when the archive began (`created_at` is when it ended) |
+| `event_marker` | the highest `ServerEvent.id` when it began; null when the archive could not vouch for the world |
+| `excluded` | the server's `backup_excluded` when it began |
+
+## Setting
+
+Two rows are not app settings and are never listed or writable through `/api/settings` (a PATCH naming
+them answers 422 `Unknown setting`): `timeline_recording_off_at` and `timeline_swept_before`, both
+ISO-8601 UTC times. See [Record-switch stamp and sweep cutoff](../explanation/timeline.md#record-switch-stamp-and-sweep-cutoff).
 
 ## ServerEvent
 
