@@ -73,6 +73,11 @@ class Settings(BaseSettings):
     # Override with LECTERN_RESTORE_DISK_RESERVE_MB.
     restore_disk_reserve_mb: int = 1024  # 1 GiB
 
+    # A server set to skip unchanged scheduled backups still gets one once its
+    # newest backup is this many days old (clamped to 1..365 when read; see
+    # docs/explanation/backups.md). Override with LECTERN_BACKUP_SKIP_MAX_AGE_DAYS.
+    backup_skip_max_age_days: int = 7
+
     # Event timeline (docs/explanation/timeline.md): days each category is
     # kept (the sweep clamps them to 1..365), and whether the categories that
     # can be switched off are recorded. LECTERN_TIMELINE_* override them.

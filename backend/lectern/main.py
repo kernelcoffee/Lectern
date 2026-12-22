@@ -143,6 +143,10 @@ async def lifespan(app: FastAPI):
         # reconcile any stale "running" statuses left by a previous process.
         get_settings().ensure_dirs()
         init_db()
+        # The timeline cannot vouch for the time Lectern was not running (nor
+        # for a switch off through its environment default): stamp it now,
+        # before anything can archive (events.py).
+        events.stamp_at_startup()
         manager.reconcile()
         _sweep_stale_parts()
         # Auto-start flagged servers (each after its own stagger delay).
