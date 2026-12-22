@@ -11,9 +11,9 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import field_validator
+from pydantic import StrictBool, WithJsonSchema, field_validator
 from sqlmodel import Field, SQLModel
 
 
@@ -128,6 +128,10 @@ class Server(SQLModel, table=True):
     backup_max: int = 10
     backup_compress: bool = True
     backup_stop_server: bool = False
+    # A recurring scheduled backup writes nothing when nothing counted as a
+    # change since the newest archive began (backup_skip.py,
+    # docs/explanation/backups.md). Off by default.
+    backup_skip_unchanged: bool = False
     status: str = ServerStatus.stopped.value
     created_at: datetime = Field(default_factory=_now)
 
@@ -162,6 +166,17 @@ class Backup(SQLModel, table=True):
     size_bytes: int = 0
     created_at: datetime = Field(default_factory=_now)
     trigger: str = "manual"  # manual | scheduled | uploaded
+    # What a later skip decision compares against (backup_skip.py,
+    # docs/explanation/backups.md); never exposed by the API. NULL on rows
+    # written before these columns existed and on uploads.
+    # The table's highest event id when the archive began; NULL when the
+    # archive cannot vouch for the world (someone online, a record switch off,
+    # not flushed, files unreadable, the server started or stopped meanwhile).
+    event_marker: int | None = Field(default=None)
+    # When the archive began (before any stop or flush).
+    started_at: datetime | None = Field(default=None)
+    # The server's ``backup_excluded`` the archive was written with.
+    excluded: str | None = Field(default=None)
 
 
 class ServerStat(SQLModel, table=True):
@@ -310,6 +325,7 @@ class ServerDetailRead(ServerRead):
     backup_max: int
     backup_compress: bool
     backup_stop_server: bool
+    backup_skip_unchanged: bool
     eula_accepted: bool
     running: bool
     # None when no management client exists (not running, proxy, < 1.21.9).
@@ -324,6 +340,12 @@ class InstallProgressRead(SQLModel):
     message: str
     done: bool
     error: str | None
+
+
+def _no_schema_default(schema: dict[str, object]) -> None:
+    """Drop ``default`` from a field's JSON schema: a PATCH field whose
+    omission keeps the stored value has none to publish."""
+    schema.pop("default", None)
 
 
 class ServerSettingsUpdate(SQLModel):
@@ -372,6 +394,21 @@ class ServerSettingsUpdate(SQLModel):
     backup_max: int | None = Field(default=None, ge=1, le=100)
     backup_compress: bool | None = None
     backup_stop_server: bool | None = None
+    # A JSON boolean only: "true", 1 or null is a 422 before anything is stored.
+    # None stands for "omitted" here; the published schema says what is
+    # accepted (a boolean, no default: omitted keeps the stored value).
+    backup_skip_unchanged: Annotated[StrictBool | None, WithJsonSchema({"type": "boolean"})] = (
+        Field(default=None, schema_extra={"json_schema_extra": _no_schema_default})
+    )
+
+    @field_validator("backup_skip_unchanged", mode="before")
+    @classmethod
+    def _skip_unchanged_not_null(cls, value: object) -> object:
+        # Runs only for a value present in the body; omitting the field keeps
+        # the stored value (JSON-merge), an explicit null is refused.
+        if value is None:
+            raise ValueError("backup_skip_unchanged must be true or false")
+        return value
 
 
 class VersionChangeRequest(SQLModel):

@@ -40,7 +40,7 @@ from fastapi import (
 )
 from sqlmodel import Session, select
 
-from .. import app_settings, events
+from .. import app_settings, backup_skip, events
 from ..config import get_settings
 from ..content import manager as content_manager
 from ..db import get_session
@@ -107,6 +107,7 @@ def _detail(server: Server) -> ServerDetailRead:
         backup_max=server.backup_max,
         backup_compress=server.backup_compress,
         backup_stop_server=server.backup_stop_server,
+        backup_skip_unchanged=server.backup_skip_unchanged,
         eula_accepted=(
             True
             if is_proxy_type(server.type)
@@ -304,6 +305,7 @@ async def clone_server(
         backup_max=source.backup_max,
         backup_compress=source.backup_compress,
         backup_stop_server=source.backup_stop_server,
+        backup_skip_unchanged=source.backup_skip_unchanged,
         # A clone never inherits auto-start — avoids a surprise double-launch.
         auto_start=False,
         status=ServerStatus.stopped.value,
@@ -428,6 +430,7 @@ _SETTING_LABELS = {
     "backup_max": "backups kept",
     "backup_compress": "backup compression",
     "backup_stop_server": "stop for backup",
+    "backup_skip_unchanged": "skip unchanged backups",
 }
 
 
@@ -474,7 +477,7 @@ async def update_server_settings(
         events.record(
             server_id,
             "settings_changed",
-            f"Settings changed: {labels}",
+            f"{backup_skip.SETTINGS_PREFIX}{labels}",
             # Only the port reaches the server directory (server.properties
             # or velocity.toml); every other field lives on Lectern's record.
             touches_files="port" in changed and installed,

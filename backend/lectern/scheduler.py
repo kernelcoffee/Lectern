@@ -16,6 +16,13 @@ included); every successful run records one ``schedule_ran`` saying what ran.
 A command schedule's whitelist, op, deop, ban, pardon and kick lines are also
 Changes, as when typed in the console (``servers/typed_commands.py``).
 
+A recurring backup schedule of a server with ``backup_skip_unchanged`` on
+asks ``backup_skip.decide`` first: when nothing changed since the newest
+archive began it writes nothing and records ``schedule_ran`` "Backup skipped:
+nothing changed since <archive>"; otherwise it archives as usual and logs why
+it did not skip (docs/explanation/backups.md). One-time schedules always
+archive. The ``schedule_ran`` texts are defined in ``backup_skip``.
+
 ``next_run`` is computed from the cron trigger directly (not from live job
 state) so it works the same under tests, before ``start()``, and for disabled
 rows being previewed.
@@ -31,7 +38,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from sqlmodel import Session, select
 
-from . import events
+from . import backup_skip, events
 from .db import engine
 from .models import Schedule, ScheduleAction
 from .servers import typed_commands
@@ -157,13 +164,13 @@ class SchedulerService:
             # crash-restart attempts, same as a user-initiated start.
             manager.reset_crash_count(server_id)
             await manager.start(server_id)
-            return "Start"
+            return backup_skip.RAN_START
         if action == ScheduleAction.stop.value:
             await manager.stop(server_id)
-            return "Stop"
+            return backup_skip.RAN_STOP
         if action == ScheduleAction.restart.value:
             await manager.restart(server_id)
-            return "Restart"
+            return backup_skip.RAN_RESTART
         if action == ScheduleAction.backup.value:
             from .backups import create_backup
             from .models import Server
@@ -171,8 +178,14 @@ class SchedulerService:
             server = session.get(Server, server_id)
             if server is None:
                 raise ValueError("Server not found")
+            # Option off: nothing is read for a decision (today's behaviour).
+            if server.backup_skip_unchanged and not schedule.one_time:
+                decision = backup_skip.decide(session, server)
+                if decision.skip:
+                    return f"{backup_skip.SKIP_PREFIX}nothing changed since {decision.reference}"
+                log.info("scheduled backup of %s not skipped: %s", server_id, decision.reason)
             await create_backup(session, server, trigger="scheduled")
-            return "Backup"
+            return backup_skip.RAN_BACKUP
         if action == ScheduleAction.update_mods.value:
             from .content.manager import apply_updates_all
             from .models import Server
@@ -183,7 +196,9 @@ class SchedulerService:
             run = await apply_updates_all(
                 session, server_id, Path(server.path), mc_version=server.mc_version
             )
-            summary = "; ".join(run.summaries) if run.summaries else "everything up to date"
+            summary = (
+                "; ".join(run.summaries) if run.summaries else backup_skip.NOTHING_TO_UPDATE
+            )
             # A change only when files moved: an update applied, or one that
             # failed after removing the old file.
             if run.applied or run.failed_partway:
@@ -195,7 +210,7 @@ class SchedulerService:
             manager.hub.publish(
                 server_id, f"[lectern] scheduled mod update: {summary}"
             )
-            return f"Mod update: {summary}"
+            return f"{backup_skip.MOD_UPDATE_PREFIX}{summary}"
         if action == ScheduleAction.command.value:
             command = schedule.command or ""
             if not command.strip():
